@@ -1,0 +1,15 @@
+{
+  "name": "where-in-san-francisco",
+  "version": "0.1.0",
+  "description": "Where in San Francisco Assistant — locate and corroborate r/WhereInSanFrancisco photos with Google Lens, Cloud Vision, Street View, Claude and SF-specific sources",
+  "private": true,
+  "scripts": {
+    "install:all": "npm install && npm --prefix server install && npm --prefix client install",
+    "dev": "concurrently -n server,client -c blue,magenta \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix client run build",
+    "start": "npm run build && npm --prefix server start"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

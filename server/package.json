@@ -1,0 +1,20 @@
+{
+  "name": "where-in-san-francisco-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "dev": "node --watch-path=./src --watch-path=./index.js index.js",
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.3.0",
+    "cheerio": "^1.0.0",
+    "dotenv": "^16.4.7",
+    "exifr": "^7.1.3",
+    "express": "^4.21.2",
+    "multer": "^2.0.2",
+    "sharp": "^0.35.5"
+  }
+}
