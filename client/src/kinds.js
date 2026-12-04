@@ -19,6 +19,8 @@ export const KINDS = {
   archive: { label: 'DigitalSF & OpenSFHistory', group: 'sf' },
   gis: { label: 'Street sweeping & parking GIS', group: 'sf' },
   murals: { label: 'SF Mural Arts archive', group: 'sf' },
+  trees: { label: 'SF Street Tree List', group: 'sf' },
+  garages: { label: 'SF garage galleries', group: 'sf' },
   heritage: { label: 'San Francisco Heritage', group: 'sf' },
   art_architecture: { label: 'Art and Architecture SF', group: 'sf' },
   other: { label: 'Other sources', group: 'web' },

@@ -4,6 +4,7 @@ import { StreetSign } from './Splash.jsx';
 import { Verdict } from './Verdict.jsx';
 import { Progress } from './Progress.jsx';
 import { Candidates, AllLocations } from './Candidates.jsx';
+import { Gallery } from './Gallery.jsx';
 import { RunningBanner } from './StopControl.jsx';
 import { LensWidget, VisionWidget, StreetViewWidget, EvidenceGroups, SourcesChecked, NextSteps } from './Widgets.jsx';
 
@@ -18,6 +19,7 @@ const initial = {
   activity: [],
   streetViews: [],
   crops: [],
+  gallery: [],
   result: null,
   usage: null,
   error: null,
@@ -56,6 +58,8 @@ function reducer(state, evt) {
       if (evt.ui?.kind === 'street_view') next.streetViews = [...state.streetViews, evt.ui];
       if (evt.ui?.kind === 'street_view_walk') next.streetViews = [...state.streetViews, ...(evt.ui.frames || [])];
       if (evt.ui?.kind === 'crop') next.crops = [...state.crops, evt.ui];
+      const pics = evt.ui?.kind === 'gallery' ? evt.ui : evt.ui?.gallery;
+      if (pics?.items?.length) next.gallery = [...state.gallery, ...pics.items.map((it) => ({ ...it, group: pics.group }))];
       return next;
     }
     case 'result':
@@ -194,6 +198,8 @@ export default function CaseView({ id, capabilities }) {
           </div>
         </section>
       )}
+
+      <Gallery items={state.gallery} />
 
       {r && <EvidenceGroups evidence={r.evidence} />}
       {r && <SourcesChecked items={r.sources_checked} />}

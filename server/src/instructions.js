@@ -58,3 +58,55 @@ export function leaningOn(text = '', terms = []) {
     .split(/(?<=[.!?])\s+|\n+/)
     .filter((sentence) => ignoredIn(unquoted(sentence), terms).length && !SETTING_ASIDE.test(sentence));
 }
+
+// Streets the user names in their note ("find this on Clement Street",
+// "somewhere on 24th Ave"), so searches stay on them.
+const STREET_TYPES = {
+  street: 'St', st: 'St', avenue: 'Ave', ave: 'Ave', av: 'Ave', boulevard: 'Blvd', blvd: 'Blvd', way: 'Way', drive: 'Dr', dr: 'Dr',
+  terrace: 'Ter', ter: 'Ter', place: 'Pl', pl: 'Pl', court: 'Ct', ct: 'Ct', lane: 'Ln', ln: 'Ln', alley: 'Alley', road: 'Rd', rd: 'Rd',
+};
+const LEAD_WORDS = new Set(['on', 'along', 'at', 'near', 'off', 'the', 'this', 'find', 'it', 'in', 'of', 'by', 'around', 'up', 'down', 'is', 'its', "it's", 'somewhere', 'from', 'to', 'and', 'or', 'a', 'same', 'that', 'not']);
+
+export function streetsIn(context = '') {
+  const out = [];
+  const re = /([A-Za-z0-9][\w'.-]*(?:\s+[A-Za-z][\w'.-]*)?)\s+(street|st|avenue|ave|av|boulevard|blvd|way|drive|dr|terrace|ter|place|pl|court|ct|lane|ln|alley|road|rd)\b\.?/gi;
+  for (const m of String(context).matchAll(re)) {
+    const words = m[1].split(/\s+/).filter((w) => !LEAD_WORDS.has(w.toLowerCase()));
+    if (!words.length) continue;
+    // "not on Market St" is not where it is.
+    const before = String(context).slice(Math.max(0, m.index - 12), m.index + m[1].length).toLowerCase();
+    if (/\bnot\b|\bisn'?t\b/.test(before)) continue;
+    const name = words.map((w) => (/^\d/.test(w) ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1).toLowerCase())).join(' ');
+    const full = `${name} ${STREET_TYPES[m[2].toLowerCase()]}`;
+    if (!out.some((s) => s.full === full)) out.push({ name, full });
+  }
+  return out;
+}
+
+// Does a search query mention one of these streets?
+export function mentionsStreet(query = '', streets = []) {
+  const q = String(query).toLowerCase();
+  return streets.some((s) => q.includes(s.name.toLowerCase()));
+}
+
+// A search aimed at a person (an artist found earlier: "Meagan Spendlove mural
+// San Francisco", "@real_neil_deal") doesn't need the user's street in it.
+const NOT_NAMES = new Set(['San', 'Francisco', 'Bay', 'Area', 'Street', 'Avenue', 'Ave', 'St', 'Blvd', 'Boulevard', 'Park', 'Mural', 'Murals', 'Art', 'Public', 'Paint', 'The', 'City', 'Golden', 'Gate', 'Instagram', 'Facebook', 'Reddit', 'North', 'South', 'East', 'West', 'Inner', 'Outer', 'Upper', 'Lower',
+  'District', 'Heights', 'Valley', 'Hill', 'Hills', 'Beach', 'Square', 'Village', 'Richmond', 'Sunset', 'Mission', 'Marina', 'Castro', 'Haight', 'Ashbury',
+  'Noe', 'Bernal', 'Potrero', 'Dogpatch', 'Bayview', 'Excelsior', 'Ingleside', 'Glen', 'Twin', 'Peaks', 'Presidio', 'Chinatown', 'Japantown', 'Tenderloin',
+  'Nob', 'Russian', 'Telegraph', 'Pacific', 'Hayes', 'Western', 'Addition', 'Cole', 'Duboce', 'Lake', 'Merced', 'Stern', 'Grove', 'Ocean', 'Market',
+  'Geary', 'Clement', 'Valencia', 'Fillmore', 'Divisadero', 'Alamo', 'Dolores', 'Embarcadero', 'Fishermans', 'Wharf', 'Union', 'Lands', 'End']);
+export function aboutAPerson(query = '', streets = []) {
+  let q = String(query);
+  if (/@\w|instagram|\bartist\b|\bpainter\b|\bmuralist\b/i.test(q)) return true;
+  for (const s of streets) q = q.replace(new RegExp(s.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), ' ');
+  const words = q.replace(/["“”(),]/g, ' ').split(/\s+/).filter(Boolean);
+  for (let i = 0; i + 1 < words.length; i++) {
+    const [a, b] = [words[i], words[i + 1]];
+    if (/^[A-Z][a-z'’-]+$/.test(a) && /^[A-Z][a-z'’-]+$/.test(b) && !NOT_NAMES.has(a) && !NOT_NAMES.has(b)) return true;
+  }
+  return false;
+}
+
+// "Ocean Ave San Francisco whale mural" and "whale mural Ocean Ave San Francisco" are the same search.
+export const searchKey = (q = '') => [...new Set(String(q).toLowerCase().replace(/[^a-z0-9@ ]+/g, ' ').split(/\s+/).filter(Boolean))].sort().join(' ');

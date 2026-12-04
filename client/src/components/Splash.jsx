@@ -55,6 +55,7 @@ export const SEARCHES = [
   { key: 'streetview', label: 'Street View', help: 'Compare candidates with Street View', needs: (c) => c.streetView, missing: 'Add GOOGLE_MAPS_API_KEY to .env' },
   { key: 'sweeping', label: 'Street Sweeping', help: 'Match a cleaning sign to city blocks' },
   { key: 'murals', label: 'Murals / Art', help: 'Artist signatures, socials, mural and art archives' },
+  { key: 'trees', label: 'Street Trees', help: 'Addresses with a kind of tree in front (city tree list)' },
 ];
 
 const STORE_KEY = 'wisf.searches';

@@ -2,6 +2,17 @@ import * as cheerio from 'cheerio';
 import { config } from './config.js';
 import { safeFetch, fetchJson } from './net.js';
 import { cropOriginal, normalizeForModel } from './image.js';
+import { IMAGES_DIR } from './jobs.js';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { frontView, houseNumber, googlePanoNear, closestGooglePano, streetSegments, blocksBetween, areaBlocks, bearing as bearingOf, metres as metresOf } from './frontage.js';
+import { rppArea, buildingsWithUnit } from './parking.js';
+import { loadBoxes, photoAt, mapViewerUrl } from './utilityboxes.js';
+import { findBusinesses } from './businesses.js';
+import { findTrees } from './trees.js';
+import { findBuildings, describeBuilding, BUILDING_KINDS } from './buildings.js';
+import { loadHearts } from './hearts.js';
+import { BOX_DECKS, deckFor, openDeck, renderPage, contactSheet } from './boxdesigns.js';
 
 // Custom tools the agent can call. Each handler returns
 //   { content: [...Anthropic content blocks], ui?: {...}, summary: 'short log line' }
@@ -10,21 +21,65 @@ import { cropOriginal, normalizeForModel } from './image.js';
 const SOURCE_KINDS = [
   'lens', 'vision', 'street_view', 'maps', 'web', 'instagram', 'facebook', 'social_other', 'reddit',
   'sf_gov', 'sf_open_data', 'stairways', 'paint_the_city', 'archive', 'gis', 'murals', 'heritage',
-  'art_architecture', 'artist_site', 'news', 'other',
+  'art_architecture', 'artist_site', 'news', 'trees', 'other',
 ];
 
 export const TOOL_DEFS = [
   {
+    name: 'box_designs',
+    description:
+      `The city's Paint the City / Paint the Void utility-box approval decks (PDFs on sf.gov): page after page of box locations with the artist's name and the design mock-up, covering far more boxes than the map's photos (Valencia, Mission St, 16th St, Divisadero, Geary/Richmond, Upper Market/Castro, Downtown/Tenderloin, Bayview). Without pages: lists each deck's pages with their text (filter with query, e.g. "Valencia" or an artist). With deck and sheets: skims the deck as contact sheets of 9 numbered page thumbnails (up to 3 sheets a call). With deck and pages: shows those pages full size (up to 6) with their text, so you can compare the design with the photo and read the location. Designs are pictures, so a text search won't find "a flower with an eye": skim the sheets of the decks that cover the likely area, then open the promising pages. Decks (deck-a is the main one): ${BOX_DECKS.map((d) => `${d.id} = ${d.title}`).join('; ')}. Another sf.gov / media.api.sf.gov / sfmta.com PDF URL from a search result (e.g. an Arts Commission utility-box approval packet) also works as deck.`,
+    input_schema: {
+      type: 'object',
+      properties: {
+        deck: { type: 'string', description: 'A deck id (deck-a, deck-b, deck-c) or an sf.gov/sfmta.com PDF URL. Leave out to list all decks.' },
+        query: { type: 'string', description: 'Words to find in page text: a street, neighborhood or artist.' },
+        pages: { type: 'array', items: { type: 'number' }, maxItems: 6, description: 'Page numbers to show as full pictures (needs deck).' },
+        sheets: { type: 'array', items: { type: 'number' }, maxItems: 3, description: 'Contact sheets to show (needs deck): sheet 1 = pages 1–9, sheet 2 = pages 10–18, and so on, as numbered thumbnails. Use them to skim a deck for a design when the text search finds nothing.' },
+      },
+    },
+  },
+  {
+    name: 'utility_boxes',
+    description:
+      "Paint the City's painted traffic-signal utility boxes (Civic Joy Fund), from the program's own map: every box's intersection, neighborhood group and coordinates, plus the artist and a photo where the map has them (about 30 of ~240 boxes). Use it whenever the photo shows a painted utility box. With show_photos it returns the box photos, 8 per page, labelled, so you can compare each with the photo; filter by query (artist, street), neighborhood, or near a point. Boxes without a photo can be checked with street_view at their intersection.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Words to match in the intersection, neighborhood or artist, e.g. "Geary", "Sami See".' },
+        neighborhood: { type: 'string', description: 'A neighborhood group from the map, e.g. "Mission", "Hayes Valley", "Richmond".' },
+        near: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' }, radius_m: { type: 'number' } }, description: 'Keep boxes within radius_m (default 800) of this point, nearest first.' },
+        show_photos: { type: 'boolean', description: 'Return the photos of matching boxes that have one, 8 per page.' },
+        page: { type: 'number', description: 'Photo page, from 1.' },
+      },
+    },
+  },
+  {
+    name: 'parking_area',
+    description:
+      'Where a Residential Permit Parking (RPP) area is. In San Francisco the letter on a parking sign ("2 HOUR PARKING … EXCEPT AREA O PERMITS") is the RPP area; street-cleaning signs have no zone letter, so a "zone" letter the user mentions is almost always an RPP area. Give the area letter(s), optionally a street fragment. Returns, per area, its extent (south/north/west/east and center), the streets that carry it when the city data names them, and sample points, ready for find_addresses near those points.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        areas: { type: 'array', items: { type: 'string' }, description: 'RPP area letters, e.g. ["O", "E"].' },
+        street: { type: 'string', description: 'Optional street name fragment to keep only that street.' },
+      },
+      required: ['areas'],
+    },
+  },
+  {
     name: 'find_addresses',
     description:
-      "List real San Francisco addresses from the city's official address registry (DataSF Enterprise Addressing System). Two ways to use it: (1) a house number, or part of one, seen in the photo: pass `number`, narrowed by a street fragment, neighborhood, ZIP or a point and radius; (2) a block, e.g. a caption saying \"800 block of Cole\": pass `street` and `block` (800 → every address 800–899 on Cole, both sides), plus `near` when a source gives a point, so the list comes back nearest-first. Returns each address with its side of the street (odd/even), coordinates and distance, ready for street_view_walk or street_view.",
+      "List real San Francisco addresses from the city's official address registry (DataSF Enterprise Addressing System). Two ways to use it: (1) a house number, or part of one, seen in the photo: pass `number`, narrowed by a street fragment, neighborhood, ZIP or a point and radius; (2) a block, e.g. a caption saying \"800 block of Cole\": pass `street` and `block` (800 → every address 800–899 on Cole, both sides), plus `near` when a source gives a point, so the list comes back nearest-first. (3) a whole street, e.g. the user says \"find this on Clement Street\" with no block: pass only `street` (plus nhood to stay in one stretch) and get one address per block along it, mid-block, ready to walk 8 blocks at a time; (4) a unit letter or number seen on a door or mailbox, e.g. unit \"A\" of a condo: pass `unit` with a street, neighborhood or `near` point, and get every building that has that unit, nearest first. Returns each address with its side of the street (odd/even), coordinates and distance, ready for street_view_walk or street_view.",
     input_schema: {
       type: 'object',
       properties: {
         number: { type: 'string', description: 'House number, digits only, e.g. "44". Leave out when using block.' },
+        unit: { type: 'string', description: 'A unit, e.g. "A", to list buildings that have it. Needs street, nhood or near.' },
         block: { type: 'number', description: 'Hundred block, e.g. 800 for "the 800 block". Needs street.' },
         number_from: { type: 'number', description: 'Optional range start instead of block, e.g. 840. Needs street.' },
         number_to: { type: 'number', description: 'Optional range end (inclusive), e.g. 860.' },
+        per_block: { type: 'number', description: 'With a street and a range: 1 = one address per block, 2 = one per side of each block. A street with no number, block or range always gives one per block.' },
         suffix: { type: 'string', description: 'Optional number suffix such as "A" or "1/2".' },
         street: { type: 'string', description: 'Optional street name or fragment, e.g. "Belvedere" or "ALV" from a partly visible sign.' },
         nhood: { type: 'string', description: 'Optional neighborhood name fragment, e.g. "Mission", "Haight", "Sunset".' },
@@ -36,6 +91,137 @@ export const TOOL_DEFS = [
         },
         limit: { type: 'number', description: 'Max addresses to return (default 80, max 200).' },
       },
+    },
+  },
+  {
+    name: 'hearts_sf',
+    description:
+      "The Hearts in SF heart sculptures on display in San Francisco (SF General Hospital Foundation, sfghf.org): title, artist, year, venue, street address and map point for each, and their photos as labelled contact sheets (H1, H2…). Use it whenever the photo shows a heart-shaped sculpture. A match gives the exact location. Pass show_photos to compare pictures; near keeps only hearts close to a point.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        show_photos: { type: 'boolean', description: 'Show the photos as contact sheets (24 per page).' },
+        page: { type: 'number', description: 'Which page of photos, 1 first.' },
+        near: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' }, radius_m: { type: 'number' } }, description: 'Only hearts within radius_m (default 1500) of this point.' },
+      },
+    },
+  },
+  {
+    name: 'sf_garages',
+    description:
+      "Compare the photo with sfgarages.com: Ian Wood's photo galleries of artsy garages and garage-door art in San Francisco, grouped by neighborhood. The photos have no addresses, so a match tells you the neighborhood (and gives the user the photo), then you narrow it down with Street View. Call it without a neighborhood to see the galleries and their sizes; then look through one neighborhood's photos as labelled contact sheets (G1, G2…), page by page. Use it whenever the photo shows a garage door, garage art or a painted garage facade.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        neighborhood: { type: 'string', enum: ['mission', 'soma', 'haight-castro', 'north-beach', 'pacific-heights', 'sunset', 'cole-valley', 'here-and-there'], description: 'Which gallery to look through. "here-and-there" is everywhere else in the city.' },
+        page: { type: 'number', description: 'Which page of the gallery (24 photos per page), 1 first.' },
+      },
+    },
+  },
+  {
+    name: 'area_blocks',
+    description:
+      "Turn an area the user bounds by streets into exact address ranges, from the city's street map, so you never guess house numbers from cross streets (in the Sunset and Richmond, 34th Ave is NOT the 3400 block of Kirkham). Either a whole area: bounds_a [\"34th Ave\", \"36th Ave\"] and bounds_b [\"Kirkham St\", \"Lawton St\"] gives every street inside it (both boundary pairs and the streets crossing in between) with its number range; or one street between two cross streets: street \"Kirkham St\", between [\"34th Ave\", \"36th Ave\"]. Then pass those numbers as number_from/number_to to find_addresses, find_buildings and street_scan, and stay inside them.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        bounds_a: { type: 'array', items: { type: 'string' }, description: 'Two parallel boundary streets, e.g. ["34th Ave", "36th Ave"].' },
+        bounds_b: { type: 'array', items: { type: 'string' }, description: 'The two boundary streets crossing them, e.g. ["Kirkham St", "Lawton St"].' },
+        street: { type: 'string', description: 'Or: one street…' },
+        between: { type: 'array', items: { type: 'string' }, description: '…between these two cross streets, e.g. ["34th Ave", "36th Ave"].' },
+      },
+    },
+  },
+  {
+    name: 'street_scan',
+    description:
+      "Scan a whole street (or a stretch of it) in Street View for something visible from the sidewalk, before choosing addresses: a building colour (\"green houses and storefronts\"), an awning, a mural, a turret. The app takes a picture of each side of the street every ~30 m and shows them to you as labelled contact sheets (8 pictures per sheet: top row one side, bottom row the other), a few sheets per part. Each picture has a tile id (T12), the side of the street and the address in front of it. Work through the parts: after each, call street_scan again with the next part and the tile ids that show what you're looking for in `hits`; after the last, call it with finish: true. It then lists the matching addresses for close-up checks. Costs no Street View checks (it has its own picture allowance).",
+    input_schema: {
+      type: 'object',
+      properties: {
+        street: { type: 'string', description: 'Street name, e.g. "Haight St".' },
+        look_for: { type: 'string', description: 'What to look for, in plain words, e.g. "green buildings or storefronts".' },
+        number_from: { type: 'number', description: 'Optional: scan only from this address number…' },
+        number_to: { type: 'number', description: '…to this one, e.g. 1300–1900 for Upper Haight. Use it for long streets.' },
+        part: { type: 'number', description: 'Which part of the sheets to show (1 first).' },
+        hits: { type: 'array', items: { type: 'string' }, description: 'Tile ids from the previous part that show what you are looking for, e.g. ["T12", "T15"].' },
+        finish: { type: 'boolean', description: 'After the last part: list every hit with its address.' },
+      },
+      required: ['street', 'look_for'],
+    },
+  },
+  {
+    name: 'find_buildings',
+    description:
+      "Find San Francisco buildings by type and size, from the Assessor's property tax roll (DataSF): each building's use (single-family house, flats, a shop with flats above, apartments, condos, commercial), number of stories and units, and year built. Use it when the user or the photo gives the kind of building, e.g. \"a house on Clement St\" → street Clement, kinds [\"house\"]; \"a three-story building\" → stories_min 3, stories_max 3. It turns a long street into a short list before any Street View. The city has no data on paint colour, so colour is for Street View to judge. Stories are as the Assessor counts them: a house over a garage may be listed one story lower or higher than it looks, so allow ±1 unless you're sure. Condo buildings list each unit's own floor count, so leave stories out when looking for condos.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        street: { type: 'string', description: 'Street name, e.g. "Clement" or "24th Ave".' },
+        kinds: {
+          type: 'array',
+          items: { type: 'string', enum: Object.keys(BUILDING_KINDS) },
+          description: 'house = single-family dwelling; flats = flats, duplex or small apartment (up to 4 units); shop_with_flats = storefront with flats above; apartments; condo; commercial; industrial; residential = any home.',
+        },
+        stories_min: { type: 'number' },
+        stories_max: { type: 'number' },
+        units_min: { type: 'number' },
+        units_max: { type: 'number' },
+        built_from: { type: 'number', description: 'Earliest year built, e.g. 1900.' },
+        built_to: { type: 'number', description: 'Latest year built, e.g. 1925.' },
+        block: { type: 'number', description: 'Hundred block on the street, e.g. 400.' },
+        number_from: { type: 'number' },
+        number_to: { type: 'number' },
+        nhood: { type: 'string', description: 'Neighborhood fragment, e.g. "Inner Richmond".' },
+        near: {
+          type: 'object',
+          properties: { lat: { type: 'number' }, lng: { type: 'number' }, radius_m: { type: 'number', description: 'Default 800, max 5000.' } },
+          description: 'Keep only buildings within radius_m of this point, nearest first.',
+        },
+        limit: { type: 'number', description: 'How many to show you (default 80, max 200). The case page gets all of them.' },
+      },
+    },
+  },
+  {
+    name: 'find_businesses',
+    description:
+      "List EVERY San Francisco business of one kind whose storefront name contains a word, from the city's Registered Business Locations (DataSF), e.g. every liquor store (words [\"liquor\"]), laundromat, or deli. Use it when the photo or the user's note points to a type of business rather than one named store (\"this sign is in front of a liquor store\"). Only open registrations inside SF, one entry per address with the names registered there, coordinates and neighborhood. Every result goes onto the user's case page automatically, each with its own Street View link, so you don't need to repeat them all: rank the ones that fit the photo and walk the best in Street View.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        words: { type: 'array', items: { type: 'string' }, description: 'Words to find in the business name, e.g. ["liquor"] or ["liquor", "wine & spirits"]. "liquor" also matches "Liquors".' },
+        nhood: { type: 'string', description: 'Optional neighborhood fragment, e.g. "Mission". Leave out to get the whole city.' },
+        street: { type: 'string', description: 'Optional street fragment, e.g. "Mission St".' },
+        near: {
+          type: 'object',
+          properties: { lat: { type: 'number' }, lng: { type: 'number' }, radius_m: { type: 'number', description: 'Default 2000, max 8000.' } },
+          description: 'Optional: keep only places within radius_m metres of this point, nearest first.',
+        },
+        limit: { type: 'number', description: 'How many to show you in the reply (default 120, max 300). The case page always gets all of them.' },
+      },
+      required: ['words'],
+    },
+  },
+  {
+    name: 'street_trees',
+    description:
+      "Find San Francisco addresses with a kind of tree in front, from the city's Street Tree List (DataSF): sidewalk and right-of-way trees, each with its species and the address it stands in front of. Use it when the photo shows distinctive trees (palms, a big cypress, a ginkgo, tree ferns) together with a house number, a street or an area: \"118 with two palms\" → kinds [\"palm\"], number 118, min_count 2. It covers street trees only, so front-yard trees are often missing: a hit raises an address, a miss doesn't rule one out. Results go onto the user's case page with Street View links.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        kinds: { type: 'array', items: { type: 'string' }, description: 'Tree kinds or species, e.g. ["palm"], ["cypress"], ["Mexican fan palm"], ["Phoenix canariensis"]. Common words (palm, cypress, pine, eucalyptus, redwood, tree fern, bottlebrush, plane tree, olive, cherry, magnolia, ginkgo, ficus) cover their genera.' },
+        number: { type: 'string', description: 'House number the trees should stand in front of, e.g. "118".' },
+        street: { type: 'string', description: 'Street name or fragment, e.g. "Stillings".' },
+        nhood: { type: 'string', description: 'Neighborhood fragment, e.g. "Bernal" or "West of Twin Peaks".' },
+        near: {
+          type: 'object',
+          properties: { lat: { type: 'number' }, lng: { type: 'number' }, radius_m: { type: 'number', description: 'Default 1500, max 8000.' } },
+          description: 'Keep only addresses within radius_m of this point, nearest first.',
+        },
+        min_count: { type: 'number', description: 'At least this many matching trees at the address (e.g. 2 for "two palms"). Default 1.' },
+        limit: { type: 'number', description: 'How many to show you (default 60, max 200). The case page gets all of them.' },
+      },
+      required: ['kinds'],
     },
   },
   {
@@ -63,7 +249,7 @@ export const TOOL_DEFS = [
   {
     name: 'street_view',
     description:
-      'Look at Google Street View at a San Francisco address, intersection or "lat,lng". For a building, pass its "lat,lng" from find_addresses and leave headings out: the camera is aimed straight at that building from the nearest panorama, with a wide frame and a zoomed frame of the upper facade (cornices, brackets, trim). Pass headings (0=N, 90=E, 180=S, 270=W) only for intersections, skyline or views along a street. Use it to confirm or reject a candidate in detail. Each case has a limited number of Street View checks, so pick candidates carefully.',
+      'Look at Google Street View at a San Francisco address, intersection or "lat,lng". For a building, pass its "lat,lng" from find_addresses as location, its street address as address (e.g. "7 Day St"), and leave headings out: the camera stands on that street in front of that number and faces the building, with a wide frame and a zoomed frame of the upper facade (cornices, brackets, trim). Pass headings (0=N, 90=E, 180=S, 270=W) only for intersections, skyline or views along a street. Use it to confirm or reject a candidate in detail. Each case has a limited number of Street View checks, so pick candidates carefully.',
     input_schema: {
       type: 'object',
       properties: {
@@ -71,6 +257,7 @@ export const TOOL_DEFS = [
         headings: { type: 'array', items: { type: 'number' }, maxItems: 4, description: 'Compass headings to view, up to 4.' },
         fov: { type: 'number', description: 'Field of view 20–120. Default 90; use 40–60 to zoom on a wall.' },
         pitch: { type: 'number', description: 'Camera pitch -90–90. Default 5; raise for tall buildings.' },
+        address: { type: 'string', description: 'The street address of the building, e.g. "7 Day St", whenever location is a lat,lng for one. The camera is then placed on that street, in front of that number.' },
       },
       required: ['location'],
     },
@@ -292,11 +479,18 @@ export async function geocode(location) {
   return { lat: r.geometry.location.lat, lng: r.geometry.location.lng, formatted: r.formatted_address };
 }
 
-export function mapsLinks({ lat, lng, heading }) {
+// With a panorama id, Google Maps opens exactly that panorama (the viewpoint is
+// only a fallback if the id has gone), so the link shows what the app chose.
+export function mapsLinks({ lat, lng, heading, id, pitch }) {
   const vp = `${lat},${lng}`;
+  const extra = [
+    id && /^[\w-]+$/.test(id) ? `&pano=${encodeURIComponent(id)}` : '',
+    heading != null ? `&heading=${Math.round(heading)}` : '',
+    pitch != null ? `&pitch=${Math.round(pitch)}` : '',
+  ].join('');
   return {
     maps: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(vp)}`,
-    streetView: `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${vp}${heading != null ? `&heading=${Math.round(heading)}` : ''}`,
+    streetView: `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${vp}${extra}`,
   };
 }
 
@@ -311,12 +505,9 @@ export function bearing(a, b) {
 const clampFov = (f) => Math.min(120, Math.max(20, Number(f) || 90));
 const clampPitch = (p) => Math.min(90, Math.max(-90, Number(p) || 0));
 
+// Google's own Street View only, never a photo someone uploaded.
 export async function panoNear(point, radius = 60) {
-  const meta = await fetchJson(
-    `https://maps.googleapis.com/maps/api/streetview/metadata?${new URLSearchParams({ location: `${point.lat},${point.lng}`, source: 'outdoor', radius: String(radius), key: config.mapsKey })}`,
-  );
-  if (meta.status !== 'OK') return null;
-  return { id: meta.pano_id, lat: meta.location.lat, lng: meta.location.lng, date: meta.date };
+  return googlePanoNear(`${point.lat},${point.lng}`, radius);
 }
 
 async function svImage(panoId, { heading, fov, pitch, size = '480x360' }) {
@@ -330,16 +521,22 @@ async function svImage(panoId, { heading, fov, pitch, size = '480x360' }) {
 const NO_KEY = { content: [txt('Street View is not configured (no GOOGLE_MAPS_API_KEY). Give the user the Google Maps link to check manually and mark street_view as "unavailable".')], summary: 'Street View unavailable (no key)' };
 const shortAddr = (s) => String(s).replace(/, San Francisco, CA \d{5}, USA$/, '').replace(/, USA$/, '');
 
-async function streetView({ location, headings, fov, pitch }) {
+const isCoords = (s) => /^\s*-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?\s*$/.test(String(s || ''));
+const addressOf = (...xs) => xs.find((x) => x && !isCoords(x) && houseNumber(x) != null) || null;
+
+async function streetView({ location, address, headings, fov, pitch }) {
   if (!config.mapsKey) return NO_KEY;
   const point = await geocode(location);
-  const pano = await panoNear(point);
+  const addr = addressOf(address, location);
+  // For a building, the panorama in front of that address on its own street.
+  const front = !headings?.length && addr ? await frontView({ address: addr, lat: point.lat, lng: point.lng }) : null;
+  const pano = front?.pano || (await panoNear(point));
   if (!pano) {
     return { content: [txt(`No outdoor Street View within 60 m of ${point.formatted}. Geocoded to ${point.lat},${point.lng}.`)], summary: `No Street View at ${point.formatted}` };
   }
   const dist = Math.round(metresBetween(pano, point));
-  const aimed = !headings?.length && dist >= 4;
-  const toward = bearing(pano, point);
+  const aimed = !headings?.length && (dist >= 4 || front?.heading != null);
+  const toward = front?.heading ?? bearing(pano, point);
   let plan;
   if (aimed) {
     // Aim at the building: one frame of the whole facade, one zoomed on the upper storey.
@@ -352,7 +549,7 @@ async function streetView({ location, headings, fov, pitch }) {
     plan = hs.map((h) => ({ heading: h, fov: fov ?? 90, pitch: pitch ?? 5, label: `Heading ${h}°` }));
   }
   const content = [
-    txt(`Geocoded "${location}" → ${point.formatted} (${point.lat.toFixed(6)}, ${point.lng.toFixed(6)}). Nearest panorama ${dist} m away at ${pano.lat.toFixed(6)}, ${pano.lng.toFixed(6)}, captured ${pano.date || 'unknown date'}; the building is at heading ${toward}° from it. Street View link facing it: ${mapsLinks({ ...pano, heading: toward }).streetView}`),
+    txt(`Geocoded "${location}" → ${point.formatted} (${point.lat.toFixed(6)}, ${point.lng.toFixed(6)}). Nearest panorama ${dist} m away at ${pano.lat.toFixed(6)}, ${pano.lng.toFixed(6)}, captured ${pano.date || 'unknown date'}; the building is at heading ${toward}° from it. Street View link facing it: ${mapsLinks({ ...pano, heading: toward }).streetView}${front ? ` (panorama chosen in front of ${addr} on its own street: ${front.method})` : ''}`),
   ];
   const shots = [];
   for (const p of plan) {
@@ -361,7 +558,7 @@ async function streetView({ location, headings, fov, pitch }) {
     content.push(txt(`${p.label}:`), img(buf));
     shots.push({ heading: p.heading, fov: p.fov, pitch: p.pitch });
   }
-  const title = /^-?\d/.test(location.trim()) && point.formatted === withCity(location) ? location : point.formatted;
+  const title = addr ? addr.replace(/, San Francisco.*$/i, '') : /^-?\d/.test(location.trim()) && point.formatted === withCity(location) ? location : point.formatted;
   return {
     content,
     summary: `Street View at ${shortAddr(title)} (${aimed ? `aimed at ${toward}°` : `${plan.map((p) => p.heading).join('°, ')}°`})`,
@@ -371,6 +568,7 @@ async function streetView({ location, headings, fov, pitch }) {
       lat: pano.lat,
       lng: pano.lng,
       target: { lat: point.lat, lng: point.lng },
+      pano: pano.id,
       date: pano.date,
       shots,
       links: mapsLinks({ ...pano, heading: shots[0]?.heading ?? toward }),
@@ -391,12 +589,14 @@ async function streetViewWalk({ stops = [], fov = 75, pitch = 12 }) {
     const label = s.label || s.location;
     try {
       const point = await geocode(s.location);
-      const pano = await panoNear(point, 50);
+      const addr = addressOf(s.label, s.location);
+      const front = addr ? await frontView({ address: addr, lat: point.lat, lng: point.lng }) : null;
+      const pano = front?.pano || (await panoNear(point, 50));
       if (!pano) {
         lines.push(`${i + 1}. ${label}: no Street View within 50 m`);
         continue;
       }
-      const heading = bearing(pano, point);
+      const heading = front?.heading ?? bearing(pano, point);
       const buf = await svImage(pano.id, { heading, fov, pitch, size: '512x384' });
       if (!buf) {
         lines.push(`${i + 1}. ${label}: image failed`);
@@ -404,7 +604,7 @@ async function streetViewWalk({ stops = [], fov = 75, pitch = 12 }) {
       }
       const links = mapsLinks({ ...pano, heading });
       content.push(txt(`Frame ${i + 1}: ${label} (heading ${heading}°, imagery ${pano.date || 'undated'}, ${links.streetView})`), img(buf));
-      frames.push({ kind: 'street_view', title: label, lat: pano.lat, lng: pano.lng, target: { lat: point.lat, lng: point.lng }, date: pano.date, shots: [{ heading, fov, pitch }], links });
+      frames.push({ kind: 'street_view', title: label, lat: pano.lat, lng: pano.lng, pano: pano.id, target: { lat: point.lat, lng: point.lng }, date: pano.date, shots: [{ heading, fov, pitch }], links });
       lines.push(`${i + 1}. ${label}: frame ${i + 1}`);
     } catch (e) {
       lines.push(`${i + 1}. ${label}: ${e.message}`);
@@ -560,6 +760,477 @@ async function sfOpenData({ action, q, dataset_id, where, select, limit = 15 }) 
   };
 }
 
+// ---------- every business of one kind ----------
+
+async function findBusinessesTool(input) {
+  const { list, terms, source } = await findBusinesses({ ...input, words: input.words || (input.word ? [input.word] : []), metresBetween });
+  const max = Math.min(300, Math.max(1, Number(input.limit) || 120));
+  const shown = list.slice(0, max);
+  const filters = [input.nhood && `neighborhood ${input.nhood}`, input.street && `street ${input.street}`, input.near && `within ${input.near.radius_m || 2000} m of ${input.near.lat},${input.near.lng}`].filter(Boolean);
+  const what = terms.map((t) => `"${t.toLowerCase()}"`).join(' or ');
+  const counts = {};
+  for (const b of list) counts[b.nhood || 'unknown'] = (counts[b.nhood || 'unknown'] || 0) + 1;
+  const byHood = Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(', ');
+  const lines = shown.map((b, i) => `${i + 1}. ${b.address} — ${b.name || '?'}${b.nhood ? ` — ${b.nhood}` : ''}${b.lat != null ? ` — ${b.lat.toFixed(6)},${b.lng.toFixed(6)}` : ''}${b.dist != null ? ` — ${b.dist} m away` : ''}`);
+  const head = `${list.length} open SF business location${list.length === 1 ? '' : 's'} with ${what} in the name${filters.length ? ` (${filters.join(', ')})` : ''}. Source: ${source}\nBy neighborhood: ${byHood || 'none'}`;
+  const tail = list.length > shown.length ? `\n…and ${list.length - shown.length} more (all of them are on the user's case page).` : '';
+  const advice = list.length
+    ? `\nAll ${list.length} are added to the user's case page with Street View links. Next: rank these by how well the street and storefront fit the photo (commercial corridor vs. corner store, building era, hills, sign style) and submit the best as candidates, most likely first, with the store name in the address, e.g. "1800 19th Ave (Nineteenth Avenue Liquors)". Use these coordinates. The registry lists registrations, so a few may have closed or changed names.`
+    : '\nNothing matched. Try a shorter word or another spelling.';
+  return {
+    content: [txt(`${head}\n${lines.join('\n')}${tail}${advice}`)],
+    summary: `Found ${list.length} SF business${list.length === 1 ? '' : 'es'} with ${what} in the name${filters.length ? ` (${filters.join(', ')})` : ''}`,
+    ui: {
+      kind: 'addresses',
+      source: 'business',
+      query: terms.join(', ').toLowerCase(),
+      count: list.length,
+      addresses: list.map((b) => ({ address: b.address, name: b.name || null, lat: b.lat, lng: b.lng, nhood: b.nhood, source: 'business' })),
+    },
+  };
+}
+
+// ---------- Hearts in SF sculptures ----------
+
+async function heartsTool(input, ctx) {
+  let hearts = (await loadHearts()).map((h, i) => ({ ...h, tag: `H${i + 1}` }));
+  if (input.near && Number.isFinite(input.near.lat) && Number.isFinite(input.near.lng)) {
+    const rad = Math.min(8000, Math.max(100, Number(input.near.radius_m) || 1500));
+    hearts = hearts.map((h) => ({ ...h, dist: Math.round(metresBetween(input.near, h)) })).filter((h) => h.dist <= rad).sort((a, b) => a.dist - b.dist);
+  }
+  const line = (h) => `${h.tag}. "${h.title}" by ${h.artist || '?'}${h.year ? ` (${h.year})` : ''} — ${h.venue ? `${h.venue}, ` : ''}${h.address} — ${h.lat.toFixed(6)},${h.lng.toFixed(6)}${h.dist != null ? ` — ${h.dist} m away` : ''}`;
+  const content = [txt(`Hearts in SF sculptures on display in San Francisco (${HEARTS_SOURCE}): ${hearts.length}${input.near ? ' near that point' : ''}.\n${hearts.map(line).join('\n')}`)];
+  let ui;
+  if (input.show_photos && hearts.length) {
+    const per = 24;
+    const pages = Math.ceil(hearts.length / per);
+    const page = Math.min(pages, Math.max(1, Math.round(Number(input.page) || 1)));
+    const slice = hearts.slice((page - 1) * per, page * per);
+    const tiles = await Promise.all(slice.map(async (h) => {
+      const img = await fetch(h.small || h.photo, { headers: { ...BROWSER_HEADERS, Referer: HEARTS_SOURCE }, signal: AbortSignal.timeout(15000) })
+        .then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => (b ? Buffer.from(b) : null)).catch(() => null);
+      return { id: h.tag, img };
+    }));
+    const pics = [];
+    for (let k = 0; k < tiles.length; k += 12) {
+      const group = tiles.slice(k, k + 12);
+      const jpg = await garageSheet(group);
+      content.push(img(jpg));
+      const src = await saveForPage(ctx.jobId, `hearts-${page}-${k / 12 + 1}`, jpg).catch(() => null);
+      if (src) pics.push({ src, caption: `Hearts in SF, ${group[0].id}–${group[group.length - 1].id}`, link: HEARTS_SOURCE });
+    }
+    const failed = tiles.filter((t) => !t.img).length;
+    content.push(txt(`Photos page ${page} of ${pages}${failed ? ` (${failed} failed to load)` : ''}. If one matches the user's photo, its line above gives the venue, address and coordinates: check it in Street View (many are in lobbies, so the street view shows the building, not the heart).${page < pages ? ` For more, call hearts_sf with show_photos and page ${page + 1}.` : ''}`));
+    ui = pics.length ? { kind: 'gallery', group: 'Hearts in SF sculptures compared', items: pics } : undefined;
+  }
+  return { content, summary: `Hearts in SF: ${hearts.length} heart${hearts.length === 1 ? '' : 's'} in San Francisco${input.show_photos ? ', photos compared' : ''}`, ui };
+}
+const HEARTS_SOURCE = 'https://sfghf.org/hearts-in-sf-sculptures/';
+
+// ---------- sfgarages.com galleries ----------
+
+const GARAGE_GALLERIES = {
+  mission: { path: '/', label: 'Mission District' },
+  soma: { path: '/soma', label: 'SOMA' },
+  'haight-castro': { path: '/haight-castro', label: 'Haight / Castro' },
+  'north-beach': { path: '/north-beach', label: 'North Beach' },
+  'pacific-heights': { path: '/pacific-hieights', label: 'Pacific Heights' }, // the site's own spelling
+  sunset: { path: '/sunset-district', label: 'Sunset District' },
+  'cole-valley': { path: '/cole-valley', label: 'Cole Valley' },
+  'here-and-there': { path: '/here-and-there', label: 'Here and There' },
+};
+const GARAGES_PER_PAGE = 24;
+const garageCache = new Map(); // neighborhood → { at, photos }
+
+async function garagePhotos(key) {
+  const hit = garageCache.get(key);
+  if (hit && Date.now() - hit.at < 12 * 3600 * 1000) return hit.photos;
+  const res = await fetch(`https://www.sfgarages.com${GARAGE_GALLERIES[key].path}`, {
+    headers: { ...BROWSER_HEADERS, Accept: 'text/html,application/xhtml+xml' },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) throw new Error(`sfgarages.com answered HTTP ${res.status}`);
+  const html = await res.text();
+  const photos = [...new Set(html.match(/https:\/\/images\.squarespace-cdn\.com\/content\/v1\/[^"'\s<>?]+/g) || [])].filter((u) => /\.(jpe?g|png|webp)$/i.test(u));
+  garageCache.set(key, { at: Date.now(), photos });
+  return photos;
+}
+
+async function garageSheet(tiles) {
+  const sharp = (await import('sharp')).default;
+  const [w, h, label, gap, cols] = [300, 225, 22, 6, 4];
+  const rows = Math.ceil(tiles.length / cols);
+  const layers = [];
+  for (const [i, t] of tiles.entries()) {
+    const x = gap + (i % cols) * (w + gap);
+    const y = gap + Math.floor(i / cols) * (h + label + gap);
+    layers.push({ input: Buffer.from(`<svg width="${w}" height="${label}"><rect width="${w}" height="${label}" fill="#111"/><text x="7" y="16" font-family="Helvetica, Arial, sans-serif" font-size="15" fill="#fff">${t.id}</text></svg>`), left: x, top: y });
+    const pic = t.img
+      ? await sharp(t.img).resize(w, h, { fit: 'cover' }).jpeg().toBuffer().catch(() => null)
+      : null;
+    layers.push({ input: pic || (await sharp({ create: { width: w, height: h, channels: 3, background: '#dddddd' } }).jpeg().toBuffer()), left: x, top: y + label });
+  }
+  return sharp({ create: { width: cols * w + (cols + 1) * gap, height: rows * (h + label + gap) + gap, channels: 3, background: '#777777' } })
+    .composite(layers).jpeg({ quality: 78 }).toBuffer();
+}
+
+async function sfGaragesTool(input, ctx) {
+  const key = input.neighborhood && GARAGE_GALLERIES[input.neighborhood] ? input.neighborhood : null;
+  if (!key) {
+    const counts = await Promise.all(Object.keys(GARAGE_GALLERIES).map(async (k) => [k, await garagePhotos(k).then((p) => p.length).catch(() => null)]));
+    const lines = counts.map(([k, n]) => `- ${k} (${GARAGE_GALLERIES[k].label}): ${n == null ? 'could not be opened' : `${n} photos, ${Math.ceil(n / GARAGES_PER_PAGE)} page${n > GARAGES_PER_PAGE ? 's' : ''}`}`);
+    return {
+      content: [txt(`sfgarages.com galleries (photos of artsy garages and garage-door art, no addresses):\n${lines.join('\n')}\nCall sf_garages with the neighborhood that fits best (the user's area, or what the photo suggests) and look through it page by page; try "here-and-there" for the rest of the city.`)],
+      summary: 'Listed the sfgarages.com neighborhood galleries',
+    };
+  }
+  const photos = await garagePhotos(key);
+  const pages = Math.max(1, Math.ceil(photos.length / GARAGES_PER_PAGE));
+  const page = Math.min(pages, Math.max(1, Math.round(Number(input.page) || 1)));
+  const first = (page - 1) * GARAGES_PER_PAGE;
+  const slice = photos.slice(first, first + GARAGES_PER_PAGE);
+  const tiles = await Promise.all(
+    slice.map(async (u, i) => {
+      const img = await fetch(`${u}?format=300w`, { headers: BROWSER_HEADERS, signal: AbortSignal.timeout(15000) })
+        .then((r) => (r.ok ? r.arrayBuffer() : null))
+        .then((b) => (b ? Buffer.from(b) : null))
+        .catch(() => null);
+      return { id: `G${first + i + 1}`, url: u, img };
+    }),
+  );
+  const loaded = tiles.filter((t) => t.img).length;
+  const content = [txt(`sfgarages.com, ${GARAGE_GALLERIES[key].label}: ${photos.length} photos; page ${page} of ${pages} (${tiles[0]?.id}–${tiles[tiles.length - 1]?.id})${loaded < tiles.length ? `, ${tiles.length - loaded} failed to load` : ''}. The site gives no addresses; a match tells you the neighborhood. Compare each photo with the user's photo (door design, colours, the house around it).`)];
+  const pics = [];
+  for (let k = 0; k < tiles.length; k += 12) {
+    const group = tiles.slice(k, k + 12);
+    const jpg = await garageSheet(group);
+    content.push(img(jpg));
+    const src = await saveForPage(ctx.jobId, `garages-${key}-${page}-${k / 12 + 1}`, jpg).catch(() => null);
+    if (src) pics.push({ src, caption: `sfgarages.com ${GARAGE_GALLERIES[key].label}, ${group[0].id}–${group[group.length - 1].id}`, link: `https://www.sfgarages.com${GARAGE_GALLERIES[key].path}` });
+  }
+  content.push(txt(`Full-size photos (open one with view_image to compare closely): ${tiles.map((t) => `${t.id} ${t.url}?format=1000w`).join(' ; ')}\n${page < pages ? `If nothing matches, call sf_garages with neighborhood "${key}" and page ${page + 1}.` : 'That was the last page of this gallery.'} If one matches, cite it as "sfgarages.com ${GARAGE_GALLERIES[key].label}, photo G…" (its number) with its link, then find the house in that neighborhood with Street View.`));
+  return {
+    content,
+    summary: `Looked at sfgarages.com ${GARAGE_GALLERIES[key].label}, photos ${tiles[0]?.id}–${tiles[tiles.length - 1]?.id} of ${photos.length}${loaded < tiles.length ? ` (${tiles.length - loaded} failed to load)` : ''}`,
+    ui: pics.length ? { kind: 'gallery', group: 'sfgarages.com photos compared', items: pics } : undefined,
+  };
+}
+
+// ---------- an area bounded by streets → exact address ranges ----------
+
+async function areaBlocksTool(input) {
+  const line = (b) => `- ${b.street}, ${b.between.join(' to ')}: numbers ${b.from}–${b.to} (${b.blocks} block${b.blocks === 1 ? '' : 's'})${b.crossings.length ? `; crosses ${b.crossings.join(', ')}` : ''}`;
+  let blocks;
+  let errors = [];
+  let what;
+  if (Array.isArray(input.bounds_a) && input.bounds_a.length === 2 && Array.isArray(input.bounds_b) && input.bounds_b.length === 2) {
+    ({ blocks, errors } = await areaBlocks(input.bounds_a, input.bounds_b));
+    what = `the area between ${input.bounds_a.join(' and ')}, and between ${input.bounds_b.join(' and ')}`;
+  } else if (input.street && Array.isArray(input.between) && input.between.length === 2) {
+    blocks = [await blocksBetween(input.street, input.between[0], input.between[1])];
+    what = `${input.street} between ${input.between.join(' and ')}`;
+  } else {
+    throw new Error('Give bounds_a and bounds_b (two streets each), or a street and between (two cross streets).');
+  }
+  if (!blocks.length) throw new Error(`Couldn't place ${what} on the city's street map. ${errors.join(' ')}`);
+  const total = blocks.reduce((n, b) => n + b.blocks, 0);
+  return {
+    content: [txt(`Address ranges for ${what}, from the city's street map (${blocks.length} street${blocks.length === 1 ? '' : 's'}, ${total} block faces):\n${blocks.map(line).join('\n')}${errors.length ? `\nNot placed: ${errors.join(' ')}` : ''}\nUse exactly these ranges: pass number_from/number_to to find_addresses, find_buildings and street_scan for each street, and don't search outside them unless the user widens the area.`)],
+    summary: `Area ${what}: ${blocks.map((b) => `${b.street} ${b.from}–${b.to}`).join(', ')}`,
+  };
+}
+
+// ---------- street scan ----------
+
+const SCAN_SPACING = 30; // metres between stops
+const SCAN_COLS = 4; // stops per contact sheet; two rows, one per side of the street
+const SCAN_TILE = { w: 360, h: 236, label: 24 };
+const SCAN_SHEETS_PER_PART = 6;
+const compassSide = (h) => ['north', 'east', 'south', 'west'][Math.round((((h % 360) + 360) % 360) / 90) % 4];
+
+// Stops every `spacing` metres along a line of [lng, lat] points, with the street's bearing there.
+function stopsAlong(line, spacing) {
+  const pts = line.map(([lng, lat]) => ({ lat, lng }));
+  const legs = [];
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const d = metresOf(pts[i - 1], pts[i]);
+    if (d > 0) legs.push({ a: pts[i - 1], b: pts[i], d, start: total });
+    total += d;
+  }
+  if (!legs.length) return [];
+  const n = Math.max(1, Math.round(total / spacing));
+  const out = [];
+  for (let k = 0; k < n; k++) {
+    const at = ((k + 0.5) * total) / n;
+    const leg = legs.find((l) => at <= l.start + l.d) || legs[legs.length - 1];
+    const f = Math.min(1, Math.max(0, (at - leg.start) / leg.d));
+    out.push({ lat: leg.a.lat + (leg.b.lat - leg.a.lat) * f, lng: leg.a.lng + (leg.b.lng - leg.a.lng) * f, bearing: bearingOf(leg.a, leg.b), t: at / total });
+  }
+  return out;
+}
+
+// The house number about this far along one side's range, on that side's parity.
+function numberAt([a, b], t) {
+  if (!a && !b) return null;
+  let n = Math.round(a + (b - a) * t);
+  if ((n - a) % 2) n += b >= a ? 1 : -1;
+  return Math.min(Math.max(a, b), Math.max(Math.min(a, b), n));
+}
+
+async function inBatches(items, size, fn) {
+  const out = [];
+  for (let i = 0; i < items.length; i += size) out.push(...(await Promise.all(items.slice(i, i + size).map(fn))));
+  return out;
+}
+
+async function scanSheet(tiles, cols) {
+  const sharp = (await import('sharp')).default;
+  const { w, h, label } = SCAN_TILE;
+  const gap = 6;
+  const sheet = sharp({ create: { width: cols * w + (cols + 1) * gap, height: 2 * (h + label) + 3 * gap, channels: 3, background: '#777777' } });
+  const layers = [];
+  for (let row = 0; row < 2; row++) {
+    for (let col = 0; col < cols; col++) {
+      const t = tiles[row][col];
+      const x = gap + col * (w + gap);
+      const y = gap + row * (h + label + gap);
+      const text = t ? `${t.id} · ${t.side[0].toUpperCase()} side${t.number ? ` · ${t.number}` : ''}` : '—';
+      layers.push({ input: Buffer.from(`<svg width="${w}" height="${label}"><rect width="${w}" height="${label}" fill="#111"/><text x="7" y="17" font-family="Helvetica, Arial, sans-serif" font-size="15" fill="#fff">${text}</text></svg>`), left: x, top: y });
+      const pic = t?.img ? await sharp(t.img).resize(w, h, { fit: 'cover' }).jpeg().toBuffer() : await sharp({ create: { width: w, height: h, channels: 3, background: '#dddddd' } }).jpeg().toBuffer();
+      layers.push({ input: pic, left: x, top: y + label });
+    }
+  }
+  return sheet.composite(layers).jpeg({ quality: 78 }).toBuffer();
+}
+
+async function buildScan({ street, number_from, number_to, look_for }, ctx, allowance) {
+  const segs = await streetSegments(street);
+  if (!segs.length) throw new Error(`No street called "${street}" in the city's street map. Check the spelling, e.g. "Haight St".`);
+  const lo = Number.isFinite(Number(number_from)) && number_from != null ? Number(number_from) : 0;
+  const hi = Number.isFinite(Number(number_to)) && number_to != null ? Number(number_to) : 1e6;
+  const name = titleCase(segs[0].name || street);
+  let stops = [];
+  for (const seg of segs) {
+    for (const line of seg.lines) {
+      for (const p of stopsAlong(line, SCAN_SPACING)) {
+        const sides = [
+          { key: 'left', heading: (p.bearing + 270) % 360, number: numberAt(seg.left, p.t) },
+          { key: 'right', heading: (p.bearing + 90) % 360, number: numberAt(seg.right, p.t) },
+        ].filter((x) => x.number == null || (x.number >= lo && x.number <= hi));
+        if (sides.length) stops.push({ seg, p, sides });
+      }
+    }
+  }
+  if (!stops.length) throw new Error(`Nothing on ${name} between numbers ${lo} and ${hi}.`);
+  let cut = '';
+  if (stops.length * 2 > allowance) {
+    const keep = Math.max(0, Math.floor(allowance / 2));
+    if (!keep) throw new Error('The street scan picture allowance for this case is used up (MAX_SCAN_PICTURES).');
+    cut = `Only the first ${keep} of ${stops.length} stops fit this case's picture allowance; scan the rest with number_from/number_to in a later case.`;
+    stops = stops.slice(0, keep);
+  }
+  // Google's own panorama nearest each stop (free lookups); drop repeats.
+  const withPano = await inBatches(stops, 8, async (s) => {
+    const b = (s.p.bearing * Math.PI) / 180;
+    const dir = { dLat: Math.cos(b) / 111320, dLng: Math.sin(b) / (111320 * Math.cos((s.p.lat * Math.PI) / 180)) };
+    const pano = await closestGooglePano(s.p, dir, 25).catch(() => null);
+    return { ...s, pano };
+  });
+  const kept = [];
+  for (const s of withPano) if (s.pano && s.pano.id !== kept[kept.length - 1]?.pano.id) kept.push(s);
+  // The street's real addresses, to name what each picture shows.
+  let addresses = [];
+  try {
+    addresses = (await findAddresses({ street, number_from: Math.max(1, lo), number_to: Math.min(hi, 99999) })).list;
+  } catch {
+    /* tiles keep their estimated numbers */
+  }
+  const nearestAddress = (n) => {
+    if (n == null) return null;
+    let best = null;
+    for (const a of addresses) if (a.num % 2 === n % 2 && (!best || Math.abs(a.num - n) < Math.abs(best.num - n))) best = a;
+    return best && Math.abs(best.num - n) <= 40 ? best : null;
+  };
+  let id = 0;
+  const tiles = [];
+  for (const [si, s] of kept.entries()) {
+    for (const side of s.sides) {
+      const real = nearestAddress(side.number);
+      tiles.push({
+        id: `T${++id}`,
+        stop: si,
+        row: side.key === 'left' ? 0 : 1,
+        side: compassSide(side.heading),
+        heading: Math.round(side.heading),
+        number: real?.num ?? side.number,
+        address: real?.address || (side.number ? `${side.number} ${name}` : null),
+        lat: real?.lat ?? s.p.lat,
+        lng: real?.lng ?? s.p.lng,
+        block: `${titleCase(s.seg.from)} → ${titleCase(s.seg.to)}`,
+        pano: s.pano,
+      });
+    }
+  }
+  await inBatches(tiles, 8, async (t) => {
+    t.img = await svImage(t.pano.id, { heading: t.heading, fov: 85, pitch: 6, size: '400x262' }).catch(() => null);
+  });
+  // Contact sheets: SCAN_COLS stops each, one side per row.
+  const sheets = [];
+  for (let k = 0; k < kept.length; k += SCAN_COLS) {
+    const stopIdx = [...Array(Math.min(SCAN_COLS, kept.length - k)).keys()].map((i) => k + i);
+    const grid = [0, 1].map((row) => stopIdx.map((si) => tiles.find((t) => t.stop === si && t.row === row) || null));
+    const jpg = await scanSheet(grid, SCAN_COLS);
+    const n = sheets.length + 1;
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const src = await saveForPage(ctx.jobId, `scan-${slug}-${lo}-${n}`, jpg).catch(() => null);
+    const own = grid.flat().filter(Boolean);
+    sheets.push({ n, jpg, src, tiles: own, block: [...new Set(own.map((t) => t.block))].join('; ') });
+  }
+  const pictures = tiles.filter((t) => t.img).length;
+  return { name, look_for, lo, hi, tiles, sheets, parts: Math.ceil(sheets.length / SCAN_SHEETS_PER_PART), hits: new Set(), pictures, cut, missing: stops.length - kept.length };
+}
+
+async function streetScanTool(input, ctx, state) {
+  if (!config.mapsKey) return NO_KEY;
+  if (!input.street) throw new Error('Give the street to scan, e.g. "Haight St".');
+  const key = [String(input.street).toLowerCase().trim(), input.number_from ?? '', input.number_to ?? ''].join('|');
+  let scan = state.scans.get(key);
+  let fresh = false;
+  if (!scan) {
+    try {
+      scan = await buildScan(input, ctx, config.maxScanPictures - state.pictures);
+    } catch (err) {
+      if (/^No street|Nothing on|allowance/.test(err.message)) throw err;
+      // A busy server (e.g. HTTP 428/429/503): wait a moment and try once more.
+      await new Promise((res) => setTimeout(res, 2500));
+      scan = await buildScan(input, ctx, config.maxScanPictures - state.pictures);
+    }
+    state.pictures += scan.pictures;
+    state.scans.set(key, scan);
+    fresh = true;
+  }
+  const unknown = [];
+  for (const h of input.hits || []) {
+    const t = scan.tiles.find((x) => x.id.toLowerCase() === String(h).trim().toLowerCase());
+    if (t) scan.hits.add(t.id);
+    else unknown.push(h);
+  }
+  const lookFor = scan.look_for || input.look_for;
+  const stretch = scan.lo || scan.hi < 1e6 ? ` (numbers ${scan.lo}–${scan.hi < 1e6 ? scan.hi : '…'})` : '';
+  const head = fresh
+    ? `Street scan of ${scan.name}${stretch}: ${scan.pictures} pictures from ${new Set(scan.tiles.map((t) => t.stop)).size} stops ~${SCAN_SPACING} m apart, on ${scan.sheets.length} contact sheets in ${scan.parts} part${scan.parts === 1 ? '' : 's'}.${scan.missing ? ` ${scan.missing} stops had no Google Street View.` : ''}${scan.cut ? ` ${scan.cut}` : ''}`
+    : '';
+  const part = input.finish ? null : Math.max(1, Math.round(Number(input.part) || 1));
+  if (part && part <= scan.parts) {
+    const shown = scan.sheets.slice((part - 1) * SCAN_SHEETS_PER_PART, part * SCAN_SHEETS_PER_PART);
+    const content = [txt(`${head ? `${head}\n` : ''}Part ${part} of ${scan.parts}. Look for: "${lookFor}". Each sheet: top row one side of the street, bottom row the other; every picture is labelled with its tile id, side and address number.${unknown.length ? ` (Ignored unknown tile ids: ${unknown.join(', ')}.)` : ''}`)];
+    for (const sh of shown) {
+      content.push(txt(`Sheet ${sh.n} — ${sh.block}: ${sh.tiles.map((t) => `${t.id} ${t.side} side ${t.address || '?'}`).join('; ')}`), img(sh.jpg));
+    }
+    const next = part < scan.parts
+      ? `call street_scan again with street "${input.street}", part ${part + 1}, and hits: the tile ids from these sheets that show it`
+      : `call street_scan with street "${input.street}", finish: true, and hits: the tile ids from these sheets that show it`;
+    content.push(txt(`Note every picture that shows "${lookFor}", including partial views and near matches in colour, then ${next}. Hits so far: ${[...scan.hits].join(', ') || 'none'}.`));
+    return {
+      content,
+      summary: `${fresh ? `Street scan of ${scan.name}${stretch} for "${lookFor}": ${scan.pictures} pictures. ` : ''}Looked at sheets ${shown[0]?.n}–${shown[shown.length - 1]?.n} of ${scan.sheets.length}${scan.hits.size ? ` (${scan.hits.size} hits so far)` : ''}`,
+      ui: { kind: 'gallery', group: `Street scan of ${scan.name}: ${lookFor}`, items: shown.filter((sh) => sh.src).map((sh) => ({ src: sh.src, caption: `Sheet ${sh.n}: ${sh.block}` })) },
+    };
+  }
+  // Finish: the hits, as addresses to check up close.
+  const hits = scan.tiles.filter((t) => scan.hits.has(t.id));
+  const byAddr = new Map();
+  for (const t of hits) {
+    const k = t.address || t.id;
+    if (!byAddr.has(k)) byAddr.set(k, { ...t, ids: [t.id] });
+    else byAddr.get(k).ids.push(t.id);
+  }
+  const list = [...byAddr.values()];
+  const lines = list.map((t, i) => `${i + 1}. ${t.address || '(no address)'} — ${t.side} side, ${t.block} — tiles ${t.ids.join(', ')} — ${t.lat.toFixed(6)},${t.lng.toFixed(6)}`);
+  const text = list.length
+    ? `Street scan of ${scan.name}${stretch} for "${lookFor}": ${list.length} place${list.length === 1 ? '' : 's'} flagged.\n${lines.join('\n')}\nNow check them up close with street_view_walk (8 per walk, using these addresses and coordinates) and pick the one that matches the photo. These go onto the user's case page with Street View links.`
+    : `Street scan of ${scan.name}${stretch} for "${lookFor}": nothing flagged in ${scan.pictures} pictures. The feature may be newer than Google's pictures, hidden by trucks or trees, or on another street.`;
+  return {
+    content: [txt(text)],
+    summary: `Street scan of ${scan.name}: ${list.length} place${list.length === 1 ? '' : 's'} showing "${lookFor}"`,
+    ui: {
+      kind: 'addresses',
+      source: 'scan',
+      count: list.length,
+      addresses: list.map((t) => ({ address: t.address || `${t.lat.toFixed(5)},${t.lng.toFixed(5)}`, name: `${t.side} side, ${t.block}`, lat: t.lat, lng: t.lng, source: 'scan' })),
+    },
+  };
+}
+
+// ---------- buildings by type and size ----------
+
+async function findBuildingsTool(input) {
+  const { list, year, kinds, source } = await findBuildings({ ...input, metresBetween });
+  const max = Math.min(200, Math.max(1, Number(input.limit) || 80));
+  const shown = list.slice(0, max);
+  const filters = [
+    input.street && `street ${input.street}`,
+    input.nhood && `neighborhood ${input.nhood}`,
+    input.block != null && `${input.block} block`,
+    input.number_from != null && `numbers ${input.number_from}–${input.number_to ?? Number(input.number_from) + 99}`,
+    kinds.length && kinds.map((k) => BUILDING_KINDS[k].label.toLowerCase()).join(' or '),
+    (input.stories_min != null || input.stories_max != null) && `stories ${input.stories_min ?? '?'}–${input.stories_max ?? '?'}`,
+    (input.units_min != null || input.units_max != null) && `units ${input.units_min ?? 0}–${input.units_max ?? '?'}`,
+    (input.built_from || input.built_to) && `built ${input.built_from || '…'}–${input.built_to || '…'}`,
+    input.near && `within ${input.near.radius_m || 800} m of ${input.near.lat},${input.near.lng}`,
+  ].filter(Boolean);
+  const lines = shown.map((b, i) => `${i + 1}. ${b.address}${b.range ? ` (${b.range})` : ''} — ${describeBuilding(b)}${b.nhood ? ` — ${b.nhood}` : ''}${b.lat != null ? ` — ${b.lat.toFixed(6)},${b.lng.toFixed(6)}` : ''}${b.dist != null ? ` — ${b.dist} m away` : ''}`);
+  const head = `${list.length} building${list.length === 1 ? '' : 's'} (${filters.join(', ')}), from the Assessor's ${year || 'latest'} roll. Source: ${source}`;
+  const tail = list.length > shown.length ? `\n…and ${list.length - shown.length} more (all on the user's case page).` : '';
+  const advice = list.length
+    ? `\nAll of them go onto the user's case page with Street View links. Walk them in order with street_view_walk (8 per walk) and judge colour, windows and trim from the frames; the roll has no colour. If none fits, loosen the filters (stories ±1, a neighbouring kind) before giving up.`
+    : '\nNothing matched. Loosen the filters: stories ±1, a neighbouring kind (house ↔ flats), or a wider year range.';
+  return {
+    content: [txt(`${head}\n${lines.join('\n')}${tail}${advice}`)],
+    summary: `Found ${list.length} building${list.length === 1 ? '' : 's'} (${filters.join(', ')})`,
+    ui: {
+      kind: 'addresses',
+      source: 'buildings',
+      count: list.length,
+      addresses: list.slice(0, 3000).map((b) => ({ address: b.address, name: describeBuilding(b), lat: b.lat, lng: b.lng, nhood: b.nhood || null, source: 'buildings' })),
+    },
+  };
+}
+
+// ---------- street trees ----------
+
+async function streetTreesTool(input) {
+  const { list, trees, terms, source } = await findTrees({ ...input, kinds: input.kinds || (input.kind ? [input.kind] : []), metresBetween });
+  const max = Math.min(200, Math.max(1, Number(input.limit) || 60));
+  const shown = list.slice(0, max);
+  const filters = [
+    input.number && `number ${input.number}`,
+    input.street && `street ${input.street}`,
+    input.nhood && `neighborhood ${input.nhood}`,
+    input.near && `within ${input.near.radius_m || 1500} m of ${input.near.lat},${input.near.lng}`,
+    Number(input.min_count) > 1 && `at least ${input.min_count} trees`,
+  ].filter(Boolean);
+  const what = (input.kinds || [input.kind]).filter(Boolean).join(' / ');
+  const lines = shown.map((a, i) => `${i + 1}. ${a.address} — ${a.trees}${a.nhood ? ` — ${a.nhood}` : ''}${a.lat != null ? ` — ${a.lat.toFixed(6)},${a.lng.toFixed(6)}` : ''}${a.dist != null ? ` — ${a.dist} m away` : ''}`);
+  const head = `${list.length} address${list.length === 1 ? '' : 'es'} with street trees matching "${what}" in front${filters.length ? ` (${filters.join(', ')})` : ''}, from ${trees} matching tree${trees === 1 ? '' : 's'} (species matched: ${terms.join(', ').toLowerCase()}). Source: ${source}`;
+  const tail = list.length > shown.length ? `\n…and ${list.length - shown.length} more (all on the user's case page).` : '';
+  const advice = list.length
+    ? '\nThe inventory lists street trees only (sidewalk and right-of-way). Front-yard trees are often missing, so rank these hits first but keep the other candidates. Compare the species with the photo (fan palm vs. date palm, trunk height) and check the best in Street View.'
+    : '\nNo street trees of that kind matched. The trees in the photo may be in a front yard, which the inventory usually leaves out, so this does not rule out any address.';
+  return {
+    content: [txt(`${head}\n${lines.join('\n')}${tail}${advice}`)],
+    summary: `Street trees: ${list.length} address${list.length === 1 ? '' : 'es'} with "${what}" trees in front${filters.length ? ` (${filters.join(', ')})` : ''}`,
+    ui: {
+      kind: 'addresses',
+      source: 'trees',
+      query: what,
+      count: list.length,
+      addresses: list.slice(0, 3000).map((a) => ({ address: a.address, name: a.trees, lat: a.lat, lng: a.lng, nhood: a.nhood || null, source: 'trees' })),
+    },
+  };
+}
+
 // ---------- street sweeping schedule ----------
 
 const SWEEP_DATASET = 'yhqp-riqs';
@@ -690,13 +1361,17 @@ function metresBetween(a, b) {
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 
-async function queryAddressRegistry(where) {
+async function queryAddressRegistry(where, { offset = 0 } = {}) {
   const headers = config.socrataToken ? { 'X-App-Token': config.socrataToken } : {};
   const params = new URLSearchParams({
     $where: where,
     $select: 'address_number,address_number_suffix,street_name,street_type,nhood,zip_code,latitude,longitude',
     $limit: '3000',
   });
+  if (offset) {
+    params.set('$offset', String(offset));
+    params.set('$order', ':id');
+  }
   const domains = [...new Set([config.openDataDomain, 'data.sfgov.org', 'data.sf.gov'])];
   let lastErr;
   for (const d of domains) {
@@ -726,10 +1401,14 @@ export function numberRange({ number, block, number_from, number_to }) {
   return null;
 }
 
-export async function findAddresses({ number, block, number_from, number_to, suffix, street, nhood, zip, near, limit = 80 }) {
-  const range = numberRange({ number, block, number_from, number_to });
-  if (!range) throw new Error('Give a house number, or a street plus a block (e.g. block 800) or a number range.');
+export async function findAddresses({ number, block, number_from, number_to, suffix, street, nhood, zip, near, per_block, limit = 80 }) {
   const frag = street ? street.toUpperCase().replace(STREET_SUFFIX, '').replace(/[^A-Z0-9 ]/g, '').trim() : '';
+  let range = numberRange({ number, block, number_from, number_to });
+  if (!range) {
+    // A street on its own: the whole street, sampled one address per block.
+    if (!frag) throw new Error('Give a house number, a street (to get one address per block along it), or a street plus a block (e.g. block 800) or a number range.');
+    range = { from: 0, to: 99999, whole: true };
+  }
   if (range.exact == null && !frag) throw new Error('A block or range search needs a street, e.g. street "Cole".');
   const extra = [];
   if (frag) extra.push(`upper(street_name) like '%${soqlStr(frag)}%'`);
@@ -744,6 +1423,14 @@ export async function findAddresses({ number, block, number_from, number_to, suf
       res = await queryAddressRegistry([`address_number=${range.exact}`, ...extra].join(' AND '));
     } catch {
       res = await queryAddressRegistry([`address_number='${range.exact}'`, ...extra].join(' AND '));
+    }
+  } else if (range.whole) {
+    // Every row on the street (one per unit, so a long street runs to thousands).
+    res = await queryAddressRegistry(extra.join(' AND '));
+    for (let offset = 3000; res.rows.length === offset && offset < 30000; offset += 3000) {
+      const more = await queryAddressRegistry(extra.join(' AND '), { offset });
+      res = { ...res, rows: res.rows.concat(more.rows) };
+      if (more.rows.length < 3000) break;
     }
   } else {
     try {
@@ -769,17 +1456,25 @@ export async function findAddresses({ number, block, number_from, number_to, suf
   for (const r of rows) {
     const sfx = (r.address_number_suffix || '').trim();
     if (suffix && sfx.toUpperCase() !== suffix.toUpperCase()) continue;
-    const addr = `${r.address_number}${sfx ? ` ${sfx}` : ''} ${titleCase(r.street_name)}${r.street_type ? ` ${titleCase(r.street_type)}` : ''}`;
-    if (seen.has(addr)) continue;
+    const streetPart = `${titleCase(r.street_name)}${r.street_type ? ` ${titleCase(r.street_type)}` : ''}`;
+    const addr = `${r.address_number}${sfx ? ` ${sfx}` : ''} ${streetPart}`;
+    // "118 A Fair Oaks" is usually the lower flat or back unit of 118 Fair Oaks:
+    // unless a suffix was asked for, one entry per building, under its main address.
+    const key = suffix ? addr : `${r.address_number} ${streetPart}`;
+    const cur = seen.get(key);
+    if (cur && (cur.suffixed === false || sfx)) continue;
     const lat = parseFloat(r.latitude);
     const lng = parseFloat(r.longitude);
     const num = parseInt(r.address_number, 10);
-    seen.set(addr, {
+    seen.set(key, {
       address: addr, num, side: num % 2 ? 'odd' : 'even', nhood: r.nhood || '', zip: r.zip_code || '',
       lat: Number.isFinite(lat) ? lat : null, lng: Number.isFinite(lng) ? lng : null,
+      suffixed: !!sfx,
     });
   }
-  let list = [...seen.values()];
+  let list = [...seen.values()].map(({ suffixed, ...a }) => a);
+  const streetTotal = list.length;
+  if (range.whole || per_block) list = onePerBlock(list, Number(per_block) === 2 ? 2 : 1);
   if (near && Number.isFinite(near.lat) && Number.isFinite(near.lng)) {
     const r = Math.min(5000, Math.max(50, Number(near.radius_m) || (range.exact == null ? 400 : 800)));
     list = list
@@ -793,24 +1488,236 @@ export async function findAddresses({ number, block, number_from, number_to, suf
     list.sort((a, b) => a.address.localeCompare(b.address));
   }
   const max = Math.min(200, Math.max(1, Number(limit) || 80));
-  return { list, shown: list.slice(0, max), source: res.url, range };
+  return { list, shown: list.slice(0, max), source: res.url, range, streetTotal };
+}
+
+// One address per hundred block (or one per side with perSide 2), picked near
+// the middle of the block so a Street View frame there shows most of it. With
+// one per block, sides alternate block by block so both get seen.
+function onePerBlock(list, perSide = 1) {
+  const groups = new Map();
+  for (const a of list) {
+    if (a.lat == null) continue;
+    const street = a.address.replace(/^\S+\s+(?:(?:[A-Z]|1\/2)\s+)?/, '');
+    const key = `${street}|${Math.floor(a.num / 100)}`;
+    if (!groups.has(key)) groups.set(key, { street, block: Math.floor(a.num / 100) * 100, rows: [] });
+    groups.get(key).rows.push(a);
+  }
+  const blocks = [...groups.values()].sort((x, y) => x.street.localeCompare(y.street) || x.block - y.block);
+  const out = [];
+  blocks.forEach((g, i) => {
+    const mid = g.block + 50;
+    const best = (side) =>
+      g.rows.filter((a) => !side || a.side === side).sort((x, y) => Math.abs(x.num - mid) - Math.abs(y.num - mid) || x.num - y.num)[0];
+    const picks = perSide === 2 ? [best('odd'), best('even')] : [best(i % 2 ? 'odd' : 'even') || best()];
+    for (const p of picks) if (p) out.push({ ...p, block: g.block, blockSize: g.rows.length });
+  });
+  return out;
 }
 
 function titleCase(s = '') {
   return String(s).toLowerCase().replace(/\b([a-z])/g, (m) => m.toUpperCase());
 }
 
+async function unitTool(input) {
+  const { list, shown, source } = await buildingsWithUnit(input, metresBetween);
+  const filters = ['street', 'nhood'].filter((k) => input[k]).map((k) => `${k}=${input[k]}`);
+  if (input.near) filters.push(`within ${input.near.radius_m || 600} m of ${input.near.lat},${input.near.lng}`);
+  const lines = shown.map((a, i) => `${i + 1}. ${a.address} — ${a.nhood || '?'} ${a.zip}${a.lat != null ? ` — ${a.lat.toFixed(6)},${a.lng.toFixed(6)}` : ''}${a.dist != null ? ` — ${a.dist} m away` : ''}`);
+  const tail = list.length > shown.length ? `\n…and ${list.length - shown.length} more. Narrow with street, nhood or a smaller near radius.` : '';
+  return {
+    content: [txt(`${list.length} building${list.length === 1 ? '' : 's'} with a unit ${String(input.unit).toUpperCase()}${filters.length ? ` (${filters.join(', ')})` : ''}${input.near ? ', nearest first' : ''}. Source: ${source}\n${lines.join('\n')}${tail}`)],
+    summary: `Found ${list.length} buildings with a unit ${String(input.unit).toUpperCase()}${filters.length ? ` (${filters.join(', ')})` : ''}`,
+    ui: { kind: 'addresses', number: `unit ${String(input.unit).toUpperCase()}`, count: list.length, addresses: list.slice(0, 200).map((a) => ({ address: a.address, lat: a.lat, lng: a.lng, nhood: a.nhood })) },
+  };
+}
+
+async function utilityBoxesTool({ query, neighborhood, near, show_photos, page = 1 }, ctx = {}) {
+  const { boxes, mid } = await loadBoxes();
+  const boxPics = [];
+  let loaded = 0;
+  const words = String(query || '').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1);
+  let list = boxes.filter((b) => {
+    const hay = `${b.name} ${b.folder} ${b.artist}`.toLowerCase();
+    if (words.length && !words.every((w) => hay.includes(w))) return false;
+    if (neighborhood && !b.folder.toLowerCase().includes(String(neighborhood).toLowerCase().split(/[ (]/)[0])) return false;
+    return true;
+  });
+  if (near && Number.isFinite(near.lat) && Number.isFinite(near.lng)) {
+    const r = Math.min(5000, Math.max(50, Number(near.radius_m) || 800));
+    list = list.filter((b) => b.lat != null).map((b) => ({ ...b, dist: Math.round(metresBetween(near, b)) })).filter((b) => b.dist <= r).sort((a, b) => a.dist - b.dist);
+  }
+  const groups = [...new Set(boxes.map((b) => b.folder).filter(Boolean))];
+  const head = `${list.length} of ${boxes.length} Paint the City boxes match${words.length || neighborhood || near ? '' : ' (all)'}; ${list.filter((b) => b.photo).length} have a photo. Map: ${mapViewerUrl(mid)}\nNeighborhood groups: ${groups.join(', ')}`;
+  const line = (b, i) => `${i + 1}. ${b.name} — ${b.folder || '?'}${b.artist ? ` — artist: ${b.artist}` : ''}${b.lat != null ? ` — ${b.lat.toFixed(6)},${b.lng.toFixed(6)}` : ''}${b.dist != null ? ` — ${b.dist} m` : ''}${b.photo ? ' — photo' : ''}`;
+  const content = [];
+  let summary;
+  if (show_photos) {
+    const withPhoto = list.filter((b) => b.photo);
+    const per = 8;
+    const p = Math.max(1, Math.floor(Number(page) || 1));
+    const slice = withPhoto.slice((p - 1) * per, p * per);
+    content.push(txt(`${head}\nPhotos ${(p - 1) * per + 1}–${(p - 1) * per + slice.length} of ${withPhoto.length}${withPhoto.length > p * per ? ` (ask for page ${p + 1} for more)` : ''}. Compare each with the submitted photo: design, colours, figures, lettering, the box's shape and surroundings.`));
+    for (const [i, b] of slice.entries()) {
+      try {
+        const res = await fetch(photoAt(b.photo, 512), { signal: AbortSignal.timeout(20000) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const buf = await normalizeForModel(Buffer.from(await res.arrayBuffer()), 512);
+        content.push(txt(`Photo ${(p - 1) * per + i + 1}: ${b.name} — ${b.folder}${b.artist ? ` — artist: ${b.artist}` : ''} — ${b.lat},${b.lng}`), img(buf));
+        loaded++;
+        // A copy for the case page: browsers can't load these photos straight from Google.
+        const src = await saveForPage(ctx.jobId, `box-${(b.name || 'box').replace(/[^\w]+/g, '-').slice(0, 40)}`, buf).catch(() => null);
+        if (src) boxPics.push({ src, caption: `${b.name}${b.artist ? ` — ${b.artist}` : ''}`, link: mapsLinks({ lat: b.lat, lng: b.lng }).maps });
+      } catch (e) {
+        content.push(txt(`Photo ${(p - 1) * per + i + 1}: ${b.name} — couldn't load (${e.message}).`));
+      }
+    }
+    const noPhoto = list.filter((b) => !b.photo);
+    if (noPhoto.length && p === 1) content.push(txt(`Boxes in this selection without a photo (${noPhoto.length}); check them with street_view at the intersection if the photos don't match:\n${noPhoto.slice(0, 60).map(line).join('\n')}${noPhoto.length > 60 ? '\n…' : ''}`));
+    summary = `Looked at ${loaded} Paint the City box photo${loaded === 1 ? '' : 's'}${loaded < slice.length ? ` (${slice.length - loaded} failed to load)` : ''}${query ? ` for "${query}"` : ''}${neighborhood ? ` in ${neighborhood}` : ''} (page ${p} of ${Math.max(1, Math.ceil(withPhoto.length / per))})`;
+  } else {
+    content.push(txt(`${head}\n${list.slice(0, 120).map(line).join('\n')}${list.length > 120 ? `\n…and ${list.length - 120} more; narrow with query, neighborhood or near.` : ''}`));
+    summary = `Listed ${list.length} Paint the City boxes${query ? ` for "${query}"` : ''}${neighborhood ? ` in ${neighborhood}` : ''}`;
+  }
+  return {
+    content,
+    summary,
+    ui: { kind: 'utility_boxes', ...(boxPics.length ? { gallery: { group: 'Paint the City map photos', items: boxPics } } : {}), count: list.length, addresses: list.slice(0, 200).filter((b) => b.lat != null).map((b) => ({ address: b.name, lat: b.lat, lng: b.lng, nhood: b.folder })) },
+  };
+}
+
+// Pictures the assistant compared, saved so the case page can show them too.
+async function saveForPage(jobId, name, buf) {
+  if (!jobId) return null;
+  const file = `${jobId}-${name}.jpg`;
+  await fs.writeFile(path.join(IMAGES_DIR, file), buf);
+  return `/api/cases/${jobId}/files/${encodeURIComponent(file)}`;
+}
+
+async function boxDesignsTool({ deck, query, pages, sheets }, ctx = {}) {
+  const words = String(query || '').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1);
+  const picked = deck ? [deckFor(deck)].filter(Boolean) : BOX_DECKS;
+  if (!picked.length) return { content: [txt(`Unknown deck "${deck}". Use ${BOX_DECKS.map((d) => d.id).join(', ')} or an sf.gov / sfmta.com PDF URL.`)], summary: 'Box designs: unknown deck' };
+
+  // Skim the deck as contact sheets.
+  if (sheets?.length && !pages?.length) {
+    const entry = await openDeck(picked[0]);
+    const total = Math.ceil(entry.pages.length / 9);
+    const pics = [];
+    const content = [txt(`${entry.deck.title} (${entry.deck.url}): ${entry.pages.length} pages, ${total} contact sheets of 9. Each thumbnail is labelled with its page number; open promising pages full size with pages.`)];
+    const shown = [];
+    for (const k of [...new Set(sheets.map((x) => Math.round(x)))].slice(0, 3)) {
+      if (k < 1 || k > total) {
+        content.push(txt(`Sheet ${k}: out of range (1–${total}).`));
+        continue;
+      }
+      const first = (k - 1) * 9 + 1;
+      const { jpg, pages: ns } = await contactSheet(entry, first, 9);
+      const notes = ns.map((n) => `p.${n}: ${entry.pages[n - 1].text.slice(0, 90) || '(picture only)'}`).join('\n');
+      content.push(txt(`Sheet ${k} (pages ${ns[0]}–${ns[ns.length - 1]}), left to right, top to bottom:\n${notes}`), img(jpg));
+      shown.push(k);
+      const src = await saveForPage(ctx.jobId, `${entry.deck.id}-sheet${k}`, jpg).catch(() => null);
+      if (src) pics.push({ src, caption: `${entry.deck.id}, pages ${ns[0]}–${ns[ns.length - 1]}`, link: entry.deck.url });
+    }
+    return {
+      content,
+      summary: `Skimmed ${entry.deck.id} contact sheet${shown.length === 1 ? '' : 's'} ${shown.join(', ')} of ${total} (pages ${(shown[0] - 1) * 9 + 1}–${Math.min(entry.pages.length, shown[shown.length - 1] * 9)})`,
+      ui: pics.length ? { kind: 'gallery', group: 'Utility-box design decks', items: pics } : undefined,
+    };
+  }
+
+  // Show pages as pictures.
+  if (pages?.length) {
+    const entry = await openDeck(picked[0]);
+    const pics = [];
+    const content = [txt(`${entry.deck.title} (${entry.deck.url}), ${entry.pages.length} pages.`)];
+    for (const n of [...new Set(pages.map((p) => Math.round(p)))].slice(0, 6)) {
+      if (n < 1 || n > entry.pages.length) {
+        content.push(txt(`Page ${n}: out of range.`));
+        continue;
+      }
+      try {
+        const png = await renderPage(entry, n, 1000);
+        const jpg = await normalizeForModel(png, 1000);
+        content.push(txt(`Page ${n} text: ${entry.pages[n - 1].text.slice(0, 600) || '(no text)'}`), img(jpg));
+        const src = await saveForPage(ctx.jobId, `${entry.deck.id}-p${n}`, jpg).catch(() => null);
+        if (src) pics.push({ src, caption: `${entry.deck.id}, page ${n}${entry.pages[n - 1].text ? `: ${entry.pages[n - 1].text.slice(0, 80)}` : ''}`, link: `${entry.deck.url}#page=${n}` });
+      } catch (e) {
+        content.push(txt(`Page ${n}: couldn't render (${e.message}). Text: ${entry.pages[n - 1].text.slice(0, 600)}`));
+      }
+    }
+    return {
+      content,
+      summary: `Looked at box design pages ${pages.slice(0, 6).join(', ')} of ${entry.deck.id}`,
+      ui: pics.length ? { kind: 'gallery', group: 'Utility-box design decks', items: pics } : undefined,
+    };
+  }
+
+  // List pages, with their text.
+  const blocks = [];
+  const status = [];
+  let matches = 0;
+  for (const d of picked) {
+    try {
+      const entry = await openDeck(d);
+      const withText = entry.pages.filter((p) => p.text.length > 20).length;
+      const hits = entry.pages.filter((p) => !words.length || words.every((w) => p.text.toLowerCase().includes(w)));
+      matches += hits.length;
+      status.push(`${d.id} ${hits.length}/${entry.pages.length}`);
+      blocks.push(`${d.id} — ${d.title} — ${entry.pages.length} pages (${withText} with text, ${Math.ceil(entry.pages.length / 9)} contact sheets) — ${d.url}\n${hits.slice(0, 150).map((p) => `  p.${p.n}: ${p.text.slice(0, words.length ? 220 : 120) || '(picture only)'}`).join('\n')}${hits.length > 150 ? '\n  …' : ''}`);
+    } catch (e) {
+      status.push(`${d.id} failed to open`);
+      blocks.push(`${d.id} — ${d.title}: couldn't open (${e.message})`);
+    }
+  }
+  const tip = words.length && !matches
+    ? 'No page text matched. The decks are mostly pictures, so skim them instead: call box_designs with deck and sheets (e.g. [1, 2, 3]).'
+    : 'Pages with little or no text are usually design mock-ups following the location page before them. Skim with sheets, or open pages (up to 6) full size.';
+  return {
+    content: [txt(`${blocks.join('\n\n')}\n\n${tip}`)],
+    summary: `Searched the utility-box design decks${query ? ` for "${query}"` : ''} → ${matches} page${matches === 1 ? '' : 's'} (${status.join(', ')})`,
+  };
+}
+
+async function parkingAreaTool(input) {
+  const { areas, notes } = await rppArea(input);
+  const f = (x) => x.toFixed(5);
+  const blocks = areas.map((a) => {
+    const n = a.blockfaces ?? a.parcels ?? 0;
+    if (!n) return `Area ${a.area}: not found in the city data.`;
+    const b = a.box;
+    return [
+      `Area ${a.area}: ${n} ${a.blockfaces != null ? 'street sides' : 'parcels'} (${a.source}).`,
+      b ? `  Extent: lat ${f(b.south)}–${f(b.north)}, lng ${f(b.west)}–${f(b.east)}; center ${f(b.center.lat)},${f(b.center.lng)}.` : '',
+      a.streets.length ? `  Streets: ${a.streets.slice(0, 40).join(', ')}${a.streets.length > 40 ? '…' : ''}` : '',
+      a.samples.length ? `  Sample points: ${a.samples.map((p) => `${f(p.lat)},${f(p.lng)}`).join('; ')}` : '',
+    ].filter(Boolean).join('\n');
+  });
+  return {
+    content: [txt(`${blocks.join('\n')}${notes.length ? `\nNotes: ${notes.join(' | ')}` : ''}\nNext: use find_addresses near the center or sample points (with unit or number when the photo shows one), then rank and walk the candidates.`)],
+    summary: `Looked up parking area${areas.length === 1 ? '' : 's'} ${areas.map((a) => `${a.area} (${a.blockfaces ?? a.parcels ?? 0})`).join(', ')}`,
+  };
+}
+
 async function findAddressesTool(input) {
-  const { list, shown, source, range } = await findAddresses(input);
+  if (input.unit && !input.number && input.block == null && input.number_from == null) return unitTool(input);
+  const { list, shown, source, range, streetTotal } = await findAddresses(input);
   const filters = ['street', 'nhood', 'zip'].filter((k) => input[k]).map((k) => `${k}=${input[k]}`);
   if (input.near) filters.push(`within ${input.near.radius_m || (range.exact == null ? 400 : 800)} m of ${input.near.lat},${input.near.lng}`);
-  const what = range.exact != null ? `numbered ${range.exact}${input.suffix ? ` ${input.suffix}` : ''}` : `numbered ${range.from}–${range.to}`;
+  const sampled = range.whole || input.per_block;
+  const what = range.exact != null
+    ? `numbered ${range.exact}${input.suffix ? ` ${input.suffix}` : ''}`
+    : range.whole
+      ? `along the whole street, one per block (of ${streetTotal} addresses)`
+      : `numbered ${range.from}–${range.to}${sampled ? `, one per block (of ${streetTotal} addresses)` : ''}`;
   const head = `${list.length} San Francisco address${list.length === 1 ? '' : 'es'} ${what}${filters.length ? ` (${filters.join(', ')})` : ''}${input.near ? ', nearest first' : ''}. Source: ${source}`;
   const lines = shown.map(
-    (a, i) => `${i + 1}. ${a.address} (${a.side} side) — ${a.nhood || '?'} ${a.zip}${a.lat != null ? ` — ${a.lat.toFixed(6)},${a.lng.toFixed(6)}` : ''}${a.dist != null ? ` — ${a.dist} m away` : ''}`,
+    (a, i) => `${i + 1}. ${a.block != null ? `[${a.block} block, ${a.blockSize} addresses] ` : ''}${a.address} (${a.side} side) — ${a.nhood || '?'} ${a.zip}${a.lat != null ? ` — ${a.lat.toFixed(6)},${a.lng.toFixed(6)}` : ''}${a.dist != null ? ` — ${a.dist} m away` : ''}`,
   );
   const tail = list.length > shown.length ? `\n…and ${list.length - shown.length} more. Narrow with street, nhood, zip or near.` : '';
-  const hint = range.exact == null && list.length
+  const hint = sampled && list.length
+    ? `\nEach is mid-block, so a Street View frame there shows most of that block face; sides alternate block by block. Walk them in order with street_view_walk, 8 per walk (each walk shows 8 blocks), until a block matches the photo; then call find_addresses with this street and that block to walk its buildings one by one. Pass per_block 2 to get one address on each side of every block.`
+    : range.exact == null && list.length
     ? `\nOdd and even numbers are on opposite sides of the street. ${input.near ? 'Walk the nearest ones first' : 'If a source gives a point, search again with near so the list is nearest-first'}: pass up to 8 of these lat,lng to street_view_walk.`
     : '';
   return {
@@ -818,9 +1725,17 @@ async function findAddressesTool(input) {
     summary: `Found ${list.length} addresses ${what}${filters.length ? ` (${filters.join(', ')})` : ''}`,
     ui: {
       kind: 'addresses',
-      number: range.exact != null ? String(range.exact) : `${range.from}–${range.to}`,
+      ...(sampled ? { source: 'street', query: input.street } : {}),
+      number: range.exact != null ? String(range.exact) : range.whole ? 'street' : `${range.from}–${range.to}`,
       count: list.length,
-      addresses: list.slice(0, 200).map((a) => ({ address: a.address, lat: a.lat, lng: a.lng, nhood: a.nhood })),
+      // All of them, not just the ones shown to the assistant, so the case page has the complete list.
+      addresses: list.slice(0, 3000).map((a) => ({
+        address: a.address,
+        lat: a.lat,
+        lng: a.lng,
+        nhood: a.nhood,
+        ...(sampled ? { source: 'street', name: `${a.block} block` } : {}),
+      })),
     },
   };
 }
@@ -828,7 +1743,7 @@ async function findAddressesTool(input) {
 // Which tools each search option adds. Tools not listed here are always on.
 export { metresBetween };
 
-const TOOL_OPTION = { find_addresses: 'sfdata', sf_open_data: 'sfdata', street_view: 'streetview', street_view_walk: 'streetview', street_sweeping: 'sweeping' };
+const TOOL_OPTION = { hearts_sf: 'murals', area_blocks: 'sfdata', street_scan: 'streetview', street_trees: 'trees', find_buildings: 'sfdata', find_addresses: 'sfdata', find_businesses: 'sfdata', sf_open_data: 'sfdata', street_view: 'streetview', street_view_walk: 'streetview', street_sweeping: 'sweeping', parking_area: 'sweeping', utility_boxes: 'murals', box_designs: 'murals' };
 
 export function toolDefsFor(options = {}) {
   return TOOL_DEFS.filter((t) => !TOOL_OPTION[t.name] || options[TOOL_OPTION[t.name]]);
@@ -836,10 +1751,21 @@ export function toolDefsFor(options = {}) {
 
 export function makeHandlers(ctx) {
   let streetViews = 0;
+  const scanState = { scans: new Map(), pictures: 0 };
   return {
+    street_scan: (input) => streetScanTool(input, ctx, scanState),
+    area_blocks: areaBlocksTool,
+    sf_garages: (input) => sfGaragesTool(input, ctx),
+    hearts_sf: (input) => heartsTool(input, ctx),
     streetViewsLeft: () => config.maxStreetViews - streetViews,
     find_addresses: findAddressesTool,
+    find_businesses: findBusinessesTool,
+    find_buildings: findBuildingsTool,
+    street_trees: streetTreesTool,
     street_sweeping: streetSweepingTool,
+    parking_area: parkingAreaTool,
+    utility_boxes: (input) => utilityBoxesTool(input, ctx),
+    box_designs: (input) => boxDesignsTool(input, ctx),
     street_view: async (input) => {
       if (streetViews >= config.maxStreetViews) {
         return {

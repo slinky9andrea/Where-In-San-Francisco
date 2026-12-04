@@ -20,6 +20,14 @@ export const SF_SOURCES = [
     use: 'Open data portal. Use the sf_open_data tool: addresses (Enterprise Addressing System), registered business locations (storefront signs), landmarks, street trees, public art, parcels.',
   },
   {
+    kind: 'trees',
+    option: 'trees',
+    name: 'SF Street Tree List',
+    url: 'https://data.sfgov.org/d/tkzw-k3nq',
+    domains: [],
+    use: 'Every street tree the city tracks, with species and the address it stands in front of. Use the street_trees tool. Front-yard trees are usually not listed.',
+  },
+  {
     kind: 'stairways',
     option: null,
     name: 'SF Stairways & Pedestrian Paths',
@@ -30,10 +38,10 @@ export const SF_SOURCES = [
   {
     kind: 'paint_the_city',
     option: 'murals',
-    name: 'Paint the City SF — utility boxes',
-    url: 'https://www.paintthecitysf.com/utilityboxlocations',
+    name: 'Paint the City — utility box map',
+    url: 'https://www.google.com/maps/d/viewer?mid=1p_wb7d9zzJ0kDY0mfsFxBs_dBtO6ZM4',
     domains: ['paintthecitysf.com'],
-    use: '322+ artist-painted traffic signal utility boxes mapped to intersections with artist attribution.',
+    use: 'The program map of painted traffic-signal utility boxes (intersections, neighborhood groups, some artists and photos). Read it with the utility_boxes tool; the old paintthecitysf.com site has expired.',
   },
   {
     kind: 'paint_the_city',
@@ -90,6 +98,31 @@ export const SF_SOURCES = [
     url: 'https://artandarchitecture-sf.com/',
     domains: ['artandarchitecture-sf.com'],
     use: 'Collection of SF public art and architecture with locations.',
+  },
+  {
+    kind: 'garages',
+    option: null,
+    name: 'SF Garages (sfgarages.com)',
+    url: 'https://www.sfgarages.com',
+    domains: ['sfgarages.com'],
+    use: "Ian Wood's photo galleries of artsy garages and garage-door art, grouped by neighborhood (Mission, SOMA, Haight/Castro, North Beach, Pacific Heights, Sunset, Cole Valley, Here and There). The photos have no addresses or captions: use the sf_garages tool to compare the photo with a neighborhood's gallery; a match tells you the neighborhood, then narrow it down with Street View.",
+  },
+  {
+    kind: 'garages',
+    option: null,
+    name: '@garagedoork.sf on Instagram',
+    url: 'https://www.instagram.com/garagedoork.sf/',
+    domains: [],
+    urls: ['instagram.com/garagedoork.sf'],
+    use: 'Instagram account of San Francisco garage doors. Instagram pages can\'t be opened here, so search for "garagedoork.sf" (posts and their captions or locations sometimes show up in search results), and treat any Lens match from this account as a strong lead.',
+  },
+  {
+    kind: 'hearts',
+    option: 'murals',
+    name: 'Hearts in SF sculptures (sfghf.org)',
+    url: 'https://sfghf.org/hearts-in-sf-sculptures/',
+    domains: ['sfghf.org'],
+    use: "The SF General Hospital Foundation's heart sculptures on display around the city, with artist, year, venue, address and photo. Use the hearts_sf tool to compare a heart-shaped sculpture with them.",
   },
 ];
 

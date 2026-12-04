@@ -19,6 +19,8 @@ export const config = {
   maxTurns: Number(env('MAX_AGENT_TURNS', '14')),
   maxWebSearches: Number(env('MAX_WEB_SEARCHES', '8')),
   maxStreetViews: Number(env('MAX_STREET_VIEW_CHECKS', '10')),
+  // Pictures a street scan may take per case (Google's Static Street View: 10,000 free a month).
+  maxScanPictures: Number(env('MAX_SCAN_PICTURES', '400')),
   maxWebFetches: Number(env('MAX_WEB_FETCHES', '10')),
   // Spending limits in US dollars for Claude (tokens + web searches).
   caseBudgetUsd: Number(env('CASE_BUDGET_USD', '0.40')),

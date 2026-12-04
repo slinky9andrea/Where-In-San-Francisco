@@ -4,11 +4,12 @@ import { optionLabels } from './options.js';
 import { emit, finishJob } from './jobs.js';
 import { resolveReddit } from './reddit.js';
 import { downloadImage, prepareImage } from './image.js';
-import { runLens, lensForModel } from './lens.js';
+import { runLens, lensForModel, placeLeads } from './lens.js';
 import { runVision, visionForModel } from './vision.js';
 import { runAgent, harvestUrls } from './agent.js';
 import { ignoreList } from './instructions.js';
-import { mapsLinks, geocode, panoNear, bearing } from './tools.js';
+import { mapsLinks, geocode } from './tools.js';
+import { frontView, houseNumber } from './frontage.js';
 
 const step = (job, id, state, label, detail) => emit(job, 'step', { id, state, label, detail });
 
@@ -138,7 +139,8 @@ export async function runCase(job, { upload, redditUrl, context, includeComments
     ];
     if (context) harvestUrls(context, seen);
 
-    const { findings, usage } = await runAgent(job, { firstMessage, image, seen, options, context });
+    const leads = options.lens && !lens.error ? placeLeads(lens).filter((l) => l.strong) : [];
+    const { findings, usage } = await runAgent(job, { firstMessage, image, seen, options, context, leads });
     const normalized = normalizeFindings(findings);
     const spots = job.events
       .filter((e) => e.type === 'tool' && (e.ui?.kind === 'street_view' || e.ui?.kind === 'street_view_walk'))
@@ -274,19 +276,20 @@ function addViewedSpots(candidates, spots) {
 
 // Every address find_addresses returned that the assistant didn't list itself
 // goes at the end, unranked, so the user always gets the complete list.
-function addRegistryRest(candidates, registry = []) {
-  const key = (a = '') => a.toLowerCase().replace(/[^a-z0-9]/g, '').replace(/(street|st|avenue|ave|boulevard|blvd|terrace|ter|way|place|pl|court|ct|drive|dr|lane|ln)$/, '');
+export function addRegistryRest(candidates, registry = []) {
+  const key = (a = '') => String(a).replace(/\s*\(.*?\)\s*/g, ' ').toLowerCase().replace(/[^a-z0-9]/g, '').replace(/(street|st|avenue|ave|boulevard|blvd|terrace|ter|way|place|pl|court|ct|drive|dr|lane|ln)$/, '');
   const have = new Set(candidates.map((c) => key(c.address)));
   const out = [...candidates];
   for (const a of registry) {
     if (have.has(key(a.address))) continue;
     have.add(key(a.address));
     out.push({
-      address: a.address,
+      address: a.name ? `${a.address} (${a.name})` : a.address,
       lat: a.lat ?? undefined,
       lng: a.lng ?? undefined,
       neighborhood: a.nhood || undefined,
       status: 'listed',
+      source: ['business', 'trees', 'street', 'buildings', 'scan'].includes(a.source) ? a.source : 'addresses',
     });
   }
   return out;
@@ -294,11 +297,34 @@ function addRegistryRest(candidates, registry = []) {
 
 // Every candidate gets its own Street View and Maps link. Candidates without
 // coordinates are geocoded (when a Maps key is set) so Street View can open there.
+const AIM_CAP = 400;
+
 async function withCandidateLinks(candidates = [], options = {}) {
   let geocodes = 0;
   let aims = 0;
   const one = async (c) => {
     const cand = { ...c };
+    // Some sources give [lng, lat]; SF is always lat ≈ 37.7, lng ≈ -122.4.
+    if (Number.isFinite(cand.lat) && Number.isFinite(cand.lng) && cand.lat < 0 && cand.lng > 0) [cand.lat, cand.lng] = [cand.lng, cand.lat];
+    // The street address alone, without a store name in brackets.
+    const plain = String(cand.address || '').replace(/\s*\(.*?\)\s*/g, ' ').trim();
+    // A real street address with no point yet: Street View's own snap for it
+    // is free, and gives both a point and the right panorama.
+    if (!(Number.isFinite(cand.lat) && Number.isFinite(cand.lng)) && options.streetview && config.mapsKey && aims < AIM_CAP && houseNumber(plain) != null) {
+      aims++;
+      try {
+        const fv = await frontView({ address: plain });
+        if (fv) {
+          cand.lat = fv.pano.lat;
+          cand.lng = fv.pano.lng;
+          cand.heading = fv.heading ?? cand.heading;
+          cand.pano = { id: fv.pano.id, lat: fv.pano.lat, lng: fv.pano.lng };
+          cand.svLink = mapsLinks({ ...fv.pano, heading: cand.heading }).streetView;
+        }
+      } catch {
+        /* geocode below */
+      }
+    }
     const hasPoint = Number.isFinite(cand.lat) && Number.isFinite(cand.lng);
     // Geocoding is a Google charge, so only when Street View is on for this case.
     if (!hasPoint && options.streetview && config.mapsKey && geocodes < 25 && cand.address) {
@@ -315,31 +341,45 @@ async function withCandidateLinks(candidates = [], options = {}) {
     const q = `${cand.address}, San Francisco, CA`;
     let streetView = cand.svLink || null;
     delete cand.svLink;
-    if (!streetView && Number.isFinite(cand.lat) && Number.isFinite(cand.lng)) {
-      streetView = mapsLinks(cand).streetView;
-      // Open Street View at the nearest panorama, turned to face the building.
-      // Metadata lookups are free, unlike images and geocoding.
-      if (options.streetview && config.mapsKey && aims < 250) {
+    if (Number.isFinite(cand.lat) && Number.isFinite(cand.lng)) {
+      // Open Street View at the panorama in front of this address on its own
+      // street, turned to face it. Metadata lookups and city data are free.
+      // A spot with no house number keeps the exact panorama it was seen from.
+      const byAddress = houseNumber(plain) != null;
+      if (options.streetview && config.mapsKey && aims < AIM_CAP && !cand.pano && (byAddress || !streetView)) {
         aims++;
         try {
-          const pano = await panoNear(cand, 50);
-          if (pano && metres(pano, cand) >= 4) {
-            cand.heading = bearing(pano, cand);
-            streetView = mapsLinks({ lat: pano.lat, lng: pano.lng, heading: cand.heading }).streetView;
+          const fv = await frontView({ address: byAddress ? plain : null, lat: cand.lat, lng: cand.lng });
+          if (fv) {
+            cand.heading = fv.heading ?? cand.heading;
+            cand.pano = { id: fv.pano.id, lat: fv.pano.lat, lng: fv.pano.lng };
+            streetView = mapsLinks({ ...fv.pano, heading: cand.heading }).streetView;
           }
         } catch {
-          /* keep the plain link */
+          /* keep what we have */
         }
       }
+      if (!streetView) streetView = mapsLinks(cand).streetView;
+    }
+    const pinned = Number.isFinite(cand.lat) && Number.isFinite(cand.lng);
+    // How far the Street View photo is from the house, when Google has none right in front of it.
+    delete cand.sv_far;
+    if (pinned && cand.pano && Number.isFinite(cand.pano.lat)) {
+      const far = Math.round(metres(cand.pano, cand));
+      if (far > 20 && houseNumber(plain) != null) cand.sv_far = far;
     }
     cand.links = {
-      maps: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}`,
+      // A pin at the city's point: Google's own search doesn't know every real address.
+      maps: pinned
+        ? `https://www.google.com/maps/search/?api=1&query=${cand.lat.toFixed(6)}%2C${cand.lng.toFixed(6)}`
+        : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}`,
       streetView,
     };
     return cand;
   };
-  // Ten at a time, so a long address list doesn't hold up the result.
-  const list = candidates.slice(0, 250);
+  // Ten at a time, so a long address list doesn't hold up the result. Past
+  // AIM_CAP, links open Street View at the place's own coordinates.
+  const list = candidates.slice(0, 1500);
   const out = [];
   for (let i = 0; i < list.length; i += 10) out.push(...(await Promise.all(list.slice(i, i + 10).map(one))));
   // A stable sort, so the assistant's own ranking stays within each status.
@@ -361,7 +401,7 @@ async function postProcess(f, seen, spots = [], options = {}, registry = []) {
     const same = out.candidates.find((c) => Number.isFinite(c.lat) && Number.isFinite(c.lng) && metres(c, loc) < 5 && c.links?.streetView);
     if (same) {
       links.streetView = same.links.streetView;
-      if (loc.heading == null && same.heading != null) loc = { ...loc, heading: same.heading };
+      loc = { ...loc, heading: same.heading ?? loc.heading, pano: same.pano };
     }
     out.location = { ...loc, links };
   } else if (loc.address || loc.cross_streets || loc.name) {
@@ -380,6 +420,38 @@ async function postProcess(f, seen, spots = [], options = {}, registry = []) {
     .filter((e) => /^https?:\/\//.test(e.url || ''))
     .map((e) => ({ ...e, linkSeen: seen.has(e.url) || seenNorm.has(norm(e.url)) || /google\.com\/maps/.test(e.url) }));
   return out;
+}
+
+// Re-aim the Street View links of a saved case with the current rules,
+// without re-running the investigation. Returns how many links changed.
+export async function relinkCase(c) {
+  const r = c?.result;
+  if (!r?.candidates?.length) return 0;
+  const options = { ...(c.input?.options || {}), streetview: true };
+  const plain = (a) => String(a || '').replace(/\s*\(.*?\)\s*/g, ' ').trim();
+  const before = r.candidates.map((x) => x.links?.streetView || null);
+  const prepped = r.candidates.map((x) => {
+    const y = { ...x };
+    if (houseNumber(plain(y.address)) != null && Number.isFinite(y.lat) && Number.isFinite(y.lng)) {
+      delete y.pano;
+    } else if (y.links?.streetView) {
+      y.svLink = y.links.streetView; // a spot without a house number keeps the view it was seen from
+    }
+    delete y.links;
+    return y;
+  });
+  // withCandidateLinks sorts by status; the saved list is already in that order.
+  r.candidates = await withCandidateLinks(prepped, options);
+  const loc = r.location;
+  if (loc && Number.isFinite(loc.lat) && Number.isFinite(loc.lng)) {
+    const same = r.candidates.find((x) => Number.isFinite(x.lat) && Number.isFinite(x.lng) && metres(x, loc) < 5 && x.links?.streetView);
+    if (same) {
+      loc.links = { ...(loc.links || {}), streetView: same.links.streetView };
+      loc.heading = same.heading ?? loc.heading;
+      loc.pano = same.pano;
+    }
+  }
+  return r.candidates.filter((x, i) => (x.links?.streetView || null) !== before[i]).length;
 }
 
 function friendlyError(err) {

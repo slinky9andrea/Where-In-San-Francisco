@@ -148,7 +148,7 @@ export function Verdict({ result, running, error, stoppedError, status, steps, s
       {streetViewOn && Number.isFinite(loc.lat) && Number.isFinite(loc.lng) && (
         <a className="verdict__sv" href={loc.links?.streetView || loc.links?.maps} target="_blank" rel="noreferrer">
           <img
-            src={`/api/streetview?lat=${loc.lat}&lng=${loc.lng}${Number.isFinite(loc.heading) ? `&heading=${Math.round(loc.heading)}` : ''}&fov=80`}
+            src={`/api/streetview?lat=${loc.lat}&lng=${loc.lng}${Number.isFinite(loc.heading) ? `&heading=${Math.round(loc.heading)}` : ''}${loc.pano?.id ? `&pano=${encodeURIComponent(loc.pano.id)}` : ''}&fov=80`}
             alt={`Street View at ${loc.name || loc.address || 'the best answer'}`}
             loading="lazy"
           />

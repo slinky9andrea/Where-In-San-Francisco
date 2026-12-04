@@ -15,7 +15,11 @@ import { isReddit } from './reddit-filter.js';
 import { SF_SOURCES } from './sources.js';
 
 const SF_DOMAINS = SF_SOURCES.flatMap((s) => s.domains);
+// Single accounts on big sites (an Instagram account), matched by the start of the link.
+const SF_URL_PREFIXES = SF_SOURCES.flatMap((s) => s.urls || []).map((u) => u.toLowerCase());
 export function isSfSource(url) {
+  const bare = String(url || '').toLowerCase().replace(/^https?:\/\/(www\.)?/, '');
+  if (SF_URL_PREFIXES.some((p) => bare.startsWith(p))) return true;
   try {
     const h = new URL(url).hostname.replace(/^www\./, '');
     return SF_DOMAINS.some((d) => h === d || h.endsWith(`.${d}`));
@@ -118,6 +122,10 @@ export function lensForModel(lens) {
   if (sf.length) {
     lines.push('MATCHES FROM SAN FRANCISCO SOURCES (read these first with web_fetch; they often name the address):\n' + sf.map((m) => `- ${m.title || '(untitled)'} — ${m.link}`).join('\n'));
   }
+  const places = placeLeads(lens);
+  if (places.length) {
+    lines.push('MATCHES WHOSE TITLES NAME A SAN FRANCISCO PLACE (strong leads: read them with web_fetch, or search that place, before guessing a street from general features like trolley wires or building style):\n' + places.map((m) => `- "${m.place}": ${m.title} — ${m.link}`).join('\n'));
+  }
   if (lens.knowledgeGraph.length) {
     lines.push('Knowledge graph: ' + lens.knowledgeGraph.map((k) => `${k.title}${k.subtitle ? ` (${k.subtitle})` : ''}`).join('; '));
   }
@@ -128,4 +136,37 @@ export function lensForModel(lens) {
   if (lens.redditCount) lines.push(`(${lens.redditCount} Reddit cop${lens.redditCount === 1 ? 'y' : 'ies'} of this photo were left out of the exact matches: they are the question being solved, not an answer.)`);
   if (lens.errors.length) lines.push('Lens errors: ' + lens.errors.join('; '));
   return lines.join('\n\n') || 'Lens returned no results.';
+}
+
+// Lens matches whose titles name a San Francisco place ("The Fulton Street
+// Sisters", "Alamo Square …"): strong leads even when the page isn't one of the
+// known SF sources, so the agent reads them before guessing a street.
+const SF_PLACES = [
+  'Alamo Square', 'Painted Ladies', 'Postcard Row', 'Haight', 'Ashbury', 'Cole Valley', 'Duboce', 'Hayes Valley', 'Western Addition', 'Fillmore',
+  'Japantown', 'Pacific Heights', 'Presidio Heights', 'Laurel Heights', 'Lower Pacific Heights', 'Cow Hollow', 'Marina District', 'Russian Hill', 'Nob Hill',
+  'Telegraph Hill', 'North Beach', 'Chinatown', 'Jackson Square', 'Mission District', 'Mission Dolores', 'Dolores Park', 'Castro', 'Noe Valley', 'Eureka Valley',
+  'Glen Park', 'Bernal Heights', 'Potrero Hill', 'Dogpatch', 'Bayview', 'Hunters Point', 'Excelsior', 'Outer Mission', 'Ingleside', 'Sunnyside', 'Diamond Heights',
+  'Twin Peaks', 'Corona Heights', 'Buena Vista', 'Inner Richmond', 'Outer Richmond', 'Richmond District', 'Inner Sunset', 'Outer Sunset', 'Sunset District',
+  'Parkside', 'West Portal', 'Forest Hill', "St. Francis Wood", 'Sea Cliff', 'Lands End', 'Golden Gate Park', 'Panhandle', 'Tenderloin', 'SoMa', 'South Beach',
+  'Rincon Hill', 'Union Square', 'Embarcadero', 'Fisherman', 'Lombard', 'Liberty Hill', 'Lower Haight', 'Upper Market', 'Dolores Heights', 'Mount Davidson',
+];
+const PLACE_RE = new RegExp(`\\b(${SF_PLACES.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\b`, 'i');
+const STREET_IN_TITLE = /\b((?:[A-Z][a-z]+|\d+(?:st|nd|rd|th))(?:\s[A-Z][a-z]+)?\s(?:Street|St\.?|Avenue|Ave\.?|Boulevard|Blvd\.?|Terrace|Way))(?=\W|$)/;
+
+export function placeLeads(lens) {
+  if (!lens || lens.skipped || lens.error) return [];
+  const out = [];
+  for (const m of [...(lens.exactMatches || []), ...(lens.visualMatches || [])]) {
+    const title = m.title || '';
+    if (!title || /reddit\.com/i.test(m.link || '') || isSfSource(m.link)) continue;
+    // A neighbourhood or landmark name is enough; a bare street name ("Claremont Avenue") must come with San Francisco.
+    const sfContext = /san francisco|\bsf\b|\bs\.f\.|sfgate|sfchronicle/i.test(`${title} ${m.link || ''} ${m.source || ''}`);
+    const named = title.match(PLACE_RE)?.[1];
+    const street = named ? null : title.match(STREET_IN_TITLE)?.[1];
+    const place = (named || street || '').replace(/^(The|A|An|On|At|Of|In)\s+/, '');
+    if (!place) continue;
+    // strong: worth holding up the write-up for (a neighbourhood or landmark, or a street with San Francisco).
+    if (!out.some((o) => o.link === m.link)) out.push({ place, title, link: m.link, source: m.source || '', strong: Boolean(named || sfContext) });
+  }
+  return out.slice(0, 6);
 }

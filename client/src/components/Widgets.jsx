@@ -207,8 +207,8 @@ export function VisionWidget({ vision, evidence }) {
   );
 }
 
-function svThumb({ lat, lng, heading = 0, fov = 90, pitch = 5 }) {
-  return `/api/streetview?lat=${lat}&lng=${lng}&heading=${heading}&fov=${fov}&pitch=${pitch}`;
+function svThumb({ lat, lng, heading = 0, fov = 90, pitch = 5, pano }) {
+  return `/api/streetview?lat=${lat}&lng=${lng}&heading=${heading}&fov=${fov}&pitch=${pitch}${pano ? `&pano=${encodeURIComponent(pano)}` : ''}`;
 }
 
 export function StreetViewWidget({ views, location, evidence, verdict, streetViewOn }) {
@@ -218,7 +218,7 @@ export function StreetViewWidget({ views, location, evidence, verdict, streetVie
     <Widget kind="street_view" title="Google Maps & Street View" verdict={v}>
       {hasPoint && streetViewOn && (
         <a className="sv-hero" href={location.links?.streetView || location.links?.maps} target="_blank" rel="noreferrer">
-          <img src={svThumb({ lat: location.lat, lng: location.lng, heading: location.heading ?? 0 })} alt={`Street View at ${location.name || 'the answer'}`} loading="lazy" />
+          <img src={svThumb({ lat: location.lat, lng: location.lng, heading: location.heading ?? 0, pano: location.pano?.id })} alt={`Street View at ${location.name || 'the answer'}`} loading="lazy" />
           <span>Street View at the answer{location.heading != null ? `, facing ${Math.round(location.heading)}°` : ''}</span>
         </a>
       )}
@@ -236,7 +236,7 @@ export function StreetViewWidget({ views, location, evidence, verdict, streetVie
             {views.map((sv, i) => (
               <li key={i}>
                 <a href={sv.links.streetView} target="_blank" rel="noreferrer">
-                  {streetViewOn && <img src={svThumb({ lat: sv.lat, lng: sv.lng, heading: sv.shots?.[0]?.heading, fov: sv.shots?.[0]?.fov })} alt="" loading="lazy" />}
+                  {streetViewOn && <img src={svThumb({ lat: sv.lat, lng: sv.lng, heading: sv.shots?.[0]?.heading, fov: sv.shots?.[0]?.fov, pitch: sv.shots?.[0]?.pitch, pano: sv.pano })} alt="" loading="lazy" />}
                   <span>{sv.title}</span>
                 </a>
                 <span className="muted">{sv.date ? `Imagery from ${sv.date}` : ''}</span>

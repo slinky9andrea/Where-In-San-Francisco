@@ -7,6 +7,9 @@ import { ensureDirs, newId, createJob, getJob, subscribe, loadCase, listCases, r
 import { runCase } from './src/analyze.js';
 import { parseOptions } from './src/options.js';
 import { todaySpend } from './src/spend.js';
+import { googlePanoNear, isGooglePanoId } from './src/frontage.js';
+import { loadHearts, isHeartPhoto } from './src/hearts.js';
+import { heartsPageHtml } from './src/heartsPage.js';
 
 await ensureDirs();
 
@@ -77,15 +80,77 @@ app.get('/api/cases/:id/image', (req, res) => {
   res.sendFile(p);
 });
 
+// Pictures the assistant compared during a case (design-deck pages and sheets).
+app.get('/api/cases/:id/files/:name', (req, res) => {
+  const { id, name } = req.params;
+  if (!/^[\w-]+$/.test(id) || !/^[\w.-]+\.jpg$/.test(name) || !name.startsWith(`${id}-`)) return res.status(400).end();
+  const p = path.join(IMAGES_DIR, name);
+  if (!fs.existsSync(p)) return res.status(404).end();
+  res.sendFile(p);
+});
+
+// Paint the City map photos in cases saved before they were copied locally:
+// browsers can't load them straight from Google, so the server fetches them.
+app.get('/api/boxphoto', async (req, res) => {
+  let u;
+  try {
+    u = new URL(String(req.query.u || ''));
+  } catch {
+    return res.status(400).end();
+  }
+  if (u.protocol !== 'https:' || u.hostname !== 'mymaps.usercontent.google.com') return res.status(400).end();
+  try {
+    const r = await fetch(u, { signal: AbortSignal.timeout(20000) });
+    if (!r.ok) return res.status(r.status).end();
+    res.set('Content-Type', r.headers.get('content-type') || 'image/jpeg');
+    res.set('Cache-Control', 'public, max-age=86400');
+    res.send(Buffer.from(await r.arrayBuffer()));
+  } catch {
+    res.status(502).end();
+  }
+});
+
+// Hearts in SF sculptures on display in San Francisco (from sfghf.org's map), and their photos.
+app.get('/api/hearts', async (_req, res) => {
+  try {
+    const all = await loadHearts({ all: true });
+    const hearts = all.filter((h) => h.inSF);
+    res.json({ hearts, outside: all.length - hearts.length, source: 'https://sfghf.org/hearts-in-sf-sculptures/' });
+  } catch (err) {
+    res.status(502).json({ error: err.message });
+  }
+});
+app.get('/api/heartphoto', async (req, res) => {
+  const u = String(req.query.u || '');
+  if (!isHeartPhoto(u)) return res.status(400).end();
+  try {
+    const r = await fetch(u, { headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36', Referer: 'https://sfghf.org/hearts-in-sf-sculptures/' }, signal: AbortSignal.timeout(20000) });
+    if (!r.ok) return res.status(r.status).end();
+    res.set('Content-Type', r.headers.get('content-type') || 'image/png');
+    res.set('Cache-Control', 'public, max-age=604800');
+    res.send(Buffer.from(await r.arrayBuffer()));
+  } catch {
+    res.status(502).end();
+  }
+});
+app.get('/hearts', (_req, res) => res.type('html').send(heartsPageHtml()));
+
 // Street View thumbnails for the results page, proxied so the key stays on the server.
 app.get('/api/streetview', async (req, res) => {
   if (!config.mapsKey) return res.status(404).end();
   const lat = Number(req.query.lat);
   const lng = Number(req.query.lng);
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return res.status(400).end();
+  let pano = typeof req.query.pano === 'string' && /^[\w-]{10,}$/.test(req.query.pano) ? req.query.pano : null;
+  // Without a panorama id, pick Google's own imagery near the point rather
+  // than whatever is closest (which can be someone's uploaded photo).
+  // (Older cases may hold the id of an uploaded photo: those are replaced too.)
+  if (pano && !(await isGooglePanoId(pano))) pano = null;
+  if (!pano) pano = (await googlePanoNear(`${lat},${lng}`, 50).catch(() => null))?.id || null;
+  if (!pano) return res.status(404).end();
   const params = new URLSearchParams({
     size: '640x400',
-    location: `${lat},${lng}`,
+    pano,
     heading: String(Number(req.query.heading) || 0),
     fov: String(Number(req.query.fov) || 90),
     pitch: String(Number(req.query.pitch) || 5),

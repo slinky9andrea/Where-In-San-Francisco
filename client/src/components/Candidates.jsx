@@ -12,7 +12,8 @@ const STATUS = {
 
 function thumb(c) {
   const h = Number.isFinite(c.heading) ? `&heading=${Math.round(c.heading)}` : '';
-  return `/api/streetview?lat=${c.lat}&lng=${c.lng}${h}&fov=80`;
+  const p = c.pano?.id ? `&pano=${encodeURIComponent(c.pano.id)}` : '';
+  return `/api/streetview?lat=${c.lat}&lng=${c.lng}${h}${p}&fov=80`;
 }
 
 function Candidate({ c, streetViewOn }) {
@@ -35,6 +36,7 @@ function Candidate({ c, streetViewOn }) {
         {c.neighborhood && <p className="cand__nhood">{c.neighborhood}</p>}
         <p className="cand__fits">{c.fits}</p>
         {c.street_view_note && <p className="cand__note">{c.street_view_note}</p>}
+        {c.sv_far && <p className="cand__note">Closest Street View is {c.sv_far} m away; Google has no photo right in front of this address. The view is turned toward it.</p>}
         <p className="cand__links">
           {c.links?.streetView ? (
             <a href={c.links.streetView} target="_blank" rel="noreferrer">Open Street View</a>
@@ -130,6 +132,9 @@ function Row({ c, best, rank }) {
         <span className={`check-chip check-chip--${chip}`}>{s.label}</span>
         {c.neighborhood && <span className="muted">{c.neighborhood}</span>}
       </div>
+      {c.sv_far && (
+        <p className="loc-row__why muted">Closest Street View is {c.sv_far} m away; Google has no photo right in front of this address. The view is turned toward it.</p>
+      )}
       {(c.fits || c.street_view_note) && <p className="loc-row__why">{[c.fits, c.street_view_note].filter(Boolean).map((t) => t.trim().replace(/([^.!?])$/, '$1.')).join(' ')}</p>}
       <p className="loc-row__links">
         {c.links?.streetView ? <a href={c.links.streetView} target="_blank" rel="noreferrer">Street View</a> : <span className="muted">No Street View point</span>}
@@ -139,12 +144,36 @@ function Row({ c, best, rank }) {
   );
 }
 
+// Long unranked lists show the first 60, with a button for the rest.
+function LongList({ rows, prefix }) {
+  const [all, setAll] = useState(false);
+  const shown = all ? rows : rows.slice(0, 60);
+  return (
+    <>
+      <ol className="loc-rows loc-rows--less">
+        {shown.map((c, i) => <Row key={`${prefix}-${c.address}-${i}`} c={c} />)}
+      </ol>
+      {rows.length > shown.length && (
+        <button type="button" className="link-btn cands__toggle" onClick={() => setAll(true)}>
+          Show all {rows.length}
+        </button>
+      )}
+    </>
+  );
+}
+
 // The complete list, at the bottom of the case: every place the assistant
 // considered, the candidates first and the less likely ones below.
 export function AllLocations({ candidates: all, best }) {
   const list = all || [];
   if (!list.length) return null;
   const unranked = list.filter((c) => c.status === 'listed');
+  const stores = unranked.filter((c) => c.source === 'business');
+  const treeHits = unranked.filter((c) => c.source === 'trees');
+  const perBlock = unranked.filter((c) => c.source === 'street');
+  const typed = unranked.filter((c) => c.source === 'buildings');
+  const scanned = unranked.filter((c) => c.source === 'scan');
+  const numbered = unranked.filter((c) => !['business', 'trees', 'street', 'buildings', 'scan'].includes(c.source));
   const less = list.filter((c) => c.status === 'ruled_out' || c.status === 'viewed');
   const open = list.filter((c) => !less.includes(c) && !unranked.includes(c));
   return (
@@ -161,13 +190,46 @@ export function AllLocations({ candidates: all, best }) {
           </ol>
         </>
       )}
-      {unranked.length > 0 && (
+      {numbered.length > 0 && (
         <>
-          <h3 className="all-locs__h">Other addresses with this number ({unranked.length})</h3>
+          <h3 className="all-locs__h">Other addresses with this number ({numbered.length})</h3>
           <p className="muted all-locs__note">From the city's address registry. Not ranked or checked, so less likely than the candidates above.</p>
-          <ol className="loc-rows loc-rows--less">
-            {unranked.map((c, i) => <Row key={`u-${c.address}-${i}`} c={c} />)}
-          </ol>
+          <LongList rows={numbered} prefix="u" />
+        </>
+      )}
+      {scanned.length > 0 && (
+        <>
+          <h3 className="all-locs__h">Places the street scan flagged ({scanned.length})</h3>
+          <p className="muted all-locs__note">Picked out from Street View pictures taken every ~30 m along the street. The contact sheets are in the pictures section above.</p>
+          <LongList rows={scanned} prefix="sc" />
+        </>
+      )}
+      {typed.length > 0 && (
+        <>
+          <h3 className="all-locs__h">Buildings that fit the description ({typed.length})</h3>
+          <p className="muted all-locs__note">From the Assessor's property records: building type, stories, units and year built. Not ranked or checked by the assistant. The records have no paint colour.</p>
+          <LongList rows={typed} prefix="g" />
+        </>
+      )}
+      {perBlock.length > 0 && (
+        <>
+          <h3 className="all-locs__h">One address per block along the street ({perBlock.length})</h3>
+          <p className="muted all-locs__note">From the city's address registry: a mid-block address on every block, so each Street View link shows most of that block. Not ranked or checked by the assistant.</p>
+          <LongList rows={perBlock} prefix="s" />
+        </>
+      )}
+      {treeHits.length > 0 && (
+        <>
+          <h3 className="all-locs__h">Addresses with matching street trees ({treeHits.length})</h3>
+          <p className="muted all-locs__note">From the city's street tree list, with the trees in front of each address. Not ranked or checked by the assistant. Front-yard trees are usually not in the list.</p>
+          <LongList rows={treeHits} prefix="t" />
+        </>
+      )}
+      {stores.length > 0 && (
+        <>
+          <h3 className="all-locs__h">Other businesses found ({stores.length})</h3>
+          <p className="muted all-locs__note">Every match from the city's registered business locations, grouped by neighborhood. Not ranked or checked by the assistant. Some may have closed or changed names since they registered.</p>
+          <LongList rows={stores} prefix="b" />
         </>
       )}
       {less.length > 0 && (

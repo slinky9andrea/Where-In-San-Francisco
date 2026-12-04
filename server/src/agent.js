@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { config, costUsd } from './config.js';
 import { systemPrompt } from './prompt.js';
-import { ignoreList, ignoredIn, leaningOn } from './instructions.js';
+import { ignoreList, ignoredIn, leaningOn, streetsIn, mentionsStreet, aboutAPerson, searchKey } from './instructions.js';
 import { toolDefsFor, makeHandlers, metresBetween } from './tools.js';
 import { emit, requestStop } from './jobs.js';
 
@@ -26,9 +26,9 @@ const FETCH_ERRORS = {
 };
 
 // Tools that pick or check a location; skipped when the lead comes from ignored things.
-const LEAD_TOOLS = new Set(['street_view', 'street_view_walk', 'find_addresses']);
+const LEAD_TOOLS = new Set(['street_view', 'street_view_walk', 'find_addresses', 'find_businesses']);
 
-const addrKey = (a = '') => String(a).toLowerCase().replace(/[^a-z0-9]/g, '').replace(/(street|st|avenue|ave|boulevard|blvd|terrace|ter|way|place|pl|court|ct|drive|dr|lane|ln)$/, '');
+const addrKey = (a = '') => String(a).replace(/\s*\(.*?\)\s*/g, ' ').toLowerCase().replace(/[^a-z0-9]/g, '').replace(/(street|st|avenue|ave|boulevard|blvd|terrace|ter|way|place|pl|court|ct|drive|dr|lane|ln)$/, '');
 
 function registryLookup(registry, address) {
   const k = addrKey(address);
@@ -57,6 +57,54 @@ function noteLooked(ui, looked) {
 
 // Up to 8 open candidates that haven't been seen in Street View, in the
 // assistant's own order.
+// A request may carry only so many pictures. Keep the user's photo (first
+// message) and the most recent Street View frames; older frames become a short
+// note. Works on copies, so the saved conversation keeps everything.
+const KEEP_IMAGES = 48;
+function pruneImages(messages, keep = KEEP_IMAGES) {
+  let seen = 0;
+  const out = messages.slice();
+  const note = { type: 'text', text: '[Street View picture from an earlier step, removed to stay under the picture limit; your notes about it still stand]' };
+  for (let i = out.length - 1; i >= 1; i--) {
+    const m = out[i];
+    if (!Array.isArray(m.content)) continue;
+    let changed = false;
+    const content = m.content.map((b) => {
+      if (b.type === 'image') {
+        seen += 1;
+        if (seen > keep) {
+          changed = true;
+          return note;
+        }
+        return b;
+      }
+      if (b.type === 'tool_result' && Array.isArray(b.content)) {
+        let inner = false;
+        const c = b.content.map((x) => {
+          if (x.type !== 'image') return x;
+          seen += 1;
+          if (seen > keep) {
+            inner = true;
+            return note;
+          }
+          return x;
+        });
+        if (inner) {
+          changed = true;
+          return { ...b, content: c };
+        }
+      }
+      return b;
+    });
+    if (changed) out[i] = { ...m, content };
+  }
+  return out;
+}
+
+// Short lists from the city's data (buildings of a type, trees, one address per
+// block) are walked in full before the write-up, while Street View checks last.
+const LIST_WALK_MAX = 64;
+
 function shortList(f = {}, looked = []) {
   const cands = Array.isArray(f.candidates) ? f.candidates : [];
   // Only real places: coordinates, or an address that starts with a house
@@ -91,9 +139,9 @@ function ignoreLeaks(f = {}, terms = []) {
   return out;
 }
 
-export async function runAgent(job, { firstMessage, image, seen, options = {}, context = '' }) {
+export async function runAgent(job, { firstMessage, image, seen, options = {}, context = '', leads = [] }) {
   const client = new Anthropic({ apiKey: config.anthropicKey });
-  const handlers = makeHandlers({ image });
+  const handlers = makeHandlers({ image, jobId: job.id });
   const messages = [{ role: 'user', content: firstMessage }];
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, searches: 0, fetches: 0, turns: 0, usd: 0 };
   const fetchHosts = new Map(); // web_fetch tool_use id → host, for readable errors
@@ -104,13 +152,25 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
   let noWebFetch = false;
   let flattenAll = false; // set if the API rejects how server-tool results are paired
   const ignored = ignoreList(context);
+  const streets = streetsIn(context);
+  let offStreetSearches = 0;
   let ignoreReminders = []; // added to the next user message
   let revisedForIgnore = false;
   let walkedShortList = false;
   let askedToRank = false;
+  let askedForEffort = false;
   let earlierCandidates = []; // from write-ups sent back for another pass
+  let lastSubmit = null; // the latest write-up, kept in case the step limit runs out
   const registry = new Map(); // address → point, from every find_addresses call
   const looked = []; // building points already seen in Street View
+  let narrowList = null; // the latest short list from find_buildings / street_trees / a whole-street sample, on the user's own clue
+  const fetchedUrls = new Set();
+  const searchQueries = [];
+  const searchKeys = new Set(); // to spot repeats
+  let repeatSearches = 0; // repeats don't count against the case's search allowance
+  let askedForLeads = false;
+  const listTried = new Set();
+  let listRounds = 0;
 
   for (let turn = 0; turn < config.maxTurns + 4; turn++) {
     if (job.hardStop.signal.aborted) throw stopError(job);
@@ -133,7 +193,7 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
       const note = `${why} Call submit_findings now with everything you have so far: every candidate (mark unverified ones "unchecked"), the evidence found, and next steps for the user. Do not call other tools.`;
       appendNote(messages, note);
     }
-    const remaining = Math.max(0, config.maxWebSearches - usage.searches);
+    const remaining = Math.max(0, config.maxWebSearches - (usage.searches - repeatSearches));
     const tools = [
       ...toolDefsFor(options),
       { type: 'web_search_20250305', name: 'web_search', max_uses: Math.max(1, Math.min(8, remaining)), user_location: SF_LOCATION },
@@ -161,7 +221,7 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
           // Some models don't accept a forced tool_choice, so submitting is
           // requested by instruction instead (see forceSubmit below).
           tool_choice: { type: 'auto' },
-          messages: withRollingCache(repairServerToolPairs(messages, { flattenAll })),
+          messages: withRollingCache(repairServerToolPairs(pruneImages(messages), { flattenAll })),
         },
         { signal: call.signal },
       );
@@ -199,12 +259,25 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
         emit(job, 'note', { text: block.text.trim() });
       } else if (block.type === 'server_tool_use' && block.name === 'web_search') {
         usage.searches++;
-        emit(job, 'tool', { tool: 'web_search', summary: `Searched the web: “${block.input?.query}”` });
+        const skey = searchKey(block.input?.query);
+        const repeat = skey && searchKeys.has(skey);
+        if (skey) searchKeys.add(skey);
+        if (block.input?.query) searchQueries.push(String(block.input.query).toLowerCase());
+        if (repeat) {
+          repeatSearches++;
+          ignoreReminders.push(`You already ran the search "${block.input?.query}" earlier; its results are above. A repeat brings nothing new and isn't counted against your search allowance, but don't repeat searches. Searches so far: ${[...new Set(searchQueries)].map((x) => `"${x}"`).join(', ')}.`);
+        }
+        emit(job, 'tool', { tool: 'web_search', summary: `${repeat ? 'Repeated a search' : 'Searched the web'}: “${block.input?.query}”` });
         const hit = ignoredIn(block.input?.query, ignored.terms);
         if (hit.length) {
           ignoreReminders.push(`Your search "${block.input?.query}" used ${hit.map((t) => `"${t}"`).join(', ')}, which the user told you to ignore (${ignored.phrases.map((p) => `"${p}"`).join(', ')}). Don't search for those again and don't use those results; search for the permanent features instead.`);
         }
+        // The user named a street: searches should stay on it.
+        if (streets.length && !repeat && !mentionsStreet(block.input?.query, streets) && !aboutAPerson(block.input?.query, streets) && ++offStreetSearches <= 3) {
+          ignoreReminders.push(`Your search "${block.input?.query}" left out ${streets.map((x) => x.full).join(' / ')}, where the user said this is. Put the street name in your searches (e.g. "${streets[0].full} San Francisco ..."), and treat results about other streets as noise unless they give an address on ${streets[0].full}.`);
+        }
       } else if (block.type === 'server_tool_use' && block.name === 'web_fetch') {
+        if (block.input?.url) fetchedUrls.add(block.input.url);
         usage.fetches++;
         let host = block.input?.url || '';
         try {
@@ -254,20 +327,62 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
     if (submit) {
       // Fill in coordinates the assistant left out, from find_addresses.
       for (const c of Array.isArray(submit.input?.candidates) ? submit.input.candidates : []) {
-        const hit = c && !Number.isFinite(c.lat) && registryLookup(registry, c.address);
+        // The city's registry point for that exact address wins over a guess.
+        const hit = c && registryLookup(registry, c.address);
         if (hit && Number.isFinite(hit.lat)) Object.assign(c, { lat: hit.lat, lng: hit.lng });
       }
       // Hold the write-up to the user's "ignore …" instruction, once.
       const final = () => ({ findings: mergeCandidates(submit.input, earlierCandidates), usage });
+      lastSubmit = submit.input;
+      // Near the step limit, take the write-up as it is: the checks below each cost a step.
+      const gatesOpen = !job.wrapReason && turn < config.maxTurns - 2;
       const remember = () => {
         earlierCandidates = mergeCandidates(submit.input, earlierCandidates).candidates || [];
       };
       const leaks = !revisedForIgnore && !job.wrapReason ? ignoreLeaks(submit.input, ignored.terms) : [];
       if (!leaks.length) {
+        // Gave up early with the user's instructions unused: one more go.
+        if (!askedForEffort && gatesOpen && (submit.input || {}).status === 'unsolved' && context && turn < 5 && usage.usd < config.caseBudgetUsd / 2) {
+          askedForEffort = true;
+          remember();
+          emit(job, 'note', { text: 'Following up on your instructions before writing up.' });
+          messages.push({
+            role: 'user',
+            content: toolUses.map((tu) => ({
+              type: 'tool_result',
+              tool_use_id: tu.id,
+              is_error: true,
+              content: tu.id === submit.id
+                ? `Not accepted yet: you stopped after ${turn + 1} steps, and the user's instructions give you clues to search on even if the photo doesn't show them clearly:\n<user_instructions>\n${context}\n</user_instructions>\nTurn each clue into a search with the tools that are on (a parking or "zone" letter → parking_area; a unit letter → find_addresses with unit near the area's points; a number → find_addresses), rank what comes back by the visual clues, ${options.streetview ? 'walk the best ones with street_view_walk, ' : ''}then call submit_findings with the ranked candidates.`
+                : 'Not run.',
+            })),
+          });
+          continue;
+        }
+        // Lens titles that name a San Francisco place are leads to follow before giving up.
+        const followed = (l) => fetchedUrls.has(l.link) || searchQueries.some((q) => q.includes(l.place.toLowerCase()));
+        const missed = leads.filter((l) => !followed(l));
+        if (!askedForLeads && gatesOpen && missed.length && missed.length === leads.length && !['confirmed', 'likely'].includes((submit.input || {}).status)) {
+          askedForLeads = true;
+          remember();
+          emit(job, 'note', { text: `Following the Lens matches that name a San Francisco place (${[...new Set(missed.map((l) => l.place))].join(', ')}) before writing up.` });
+          messages.push({
+            role: 'user',
+            content: toolUses.map((tu) => ({
+              type: 'tool_result',
+              tool_use_id: tu.id,
+              is_error: true,
+              content: tu.id === submit.id
+                ? `Not accepted yet: Google Lens returned matches whose titles name San Francisco places, and you haven't followed any of them:\n${missed.map((l) => `- "${l.place}": ${l.title} — ${l.link}`).join('\n')}\nThese beat guesses from general features (trolley wires, building style). Read the pages with web_fetch (blogs and articles often give the street or address; for stock photos, the title's place is the lead), or search that place plus what you see (e.g. "${missed[0].place} San Francisco <feature>"). Then check what they point to${options.sfdata ? ' with find_addresses or find_buildings' : ''}${options.streetview ? ' and Street View' : ''}, and submit again.`
+                : 'Not run.',
+            })),
+          });
+          continue;
+        }
         // A long address list and no short list: have the assistant rank it first.
         const f = submit.input || {};
         const openCount = (Array.isArray(f.candidates) ? f.candidates : []).filter((c) => c && ['unchecked', 'possible', 'likely', 'confirmed'].includes(c.status)).length;
-        if (!askedToRank && !job.wrapReason && f.status !== 'solved' && registry.size > 8 && openCount < 8) {
+        if (!askedToRank && gatesOpen && f.status !== 'solved' && registry.size > 8 && openCount < 8) {
           askedToRank = true;
           remember();
           emit(job, 'note', { text: `Ranking the ${registry.size} matching addresses before writing up.` });
@@ -278,15 +393,53 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
               tool_use_id: tu.id,
               is_error: true,
               content: tu.id === submit.id
-                ? `Not accepted yet. find_addresses gave you ${registry.size} addresses and you listed only ${openCount} open candidate${openCount === 1 ? '' : 's'}. Don't leave the user without a list: rank those addresses by how well each street and neighborhood fits what the photo shows (housing type and era, siding, stairs, hills, street width, residential vs commercial) and call submit_findings again with them as candidates, most likely first: at least the top 20 with status "unchecked" and a one-line reason each, and any that clearly can't fit as "ruled_out" with why. Use the coordinates from find_addresses.${options.streetview ? ' The app will then walk the top ones in Street View for you.' : ''} Don't call other tools.`
+                ? `Not accepted yet. The city lists (find_addresses / find_businesses) gave you ${registry.size} places and you listed only ${openCount} open candidate${openCount === 1 ? '' : 's'}. Don't leave the user without a list: rank those places by how well each street and neighborhood fits what the photo shows (housing type and era, siding, stairs, hills, street width, residential vs commercial) and call submit_findings again with them as candidates, most likely first: at least the top 20 with status "unchecked" and a one-line reason each, and any that clearly can't fit as "ruled_out" with why. Use the coordinates from those lists, and keep a store's name in its address, e.g. "1800 19th Ave (Nineteenth Avenue Liquors)".${options.streetview ? ' The app will then walk the top ones in Street View for you.' : ''} Don't call other tools.`
                 : 'Not run.',
             })),
           });
           forceSubmit = true;
           continue;
         }
+        // Before accepting, walk the rest of a short list from the city's data.
+        const listLeft = narrowList && options.streetview && gatesOpen
+          ? narrowList.items.filter((a) => !listTried.has(a.address) && !looked.some((p) => metresBetween(p, a) < 12))
+          : [];
+        if (listLeft.length && handlers.streetViewsLeft() >= 2 && listRounds < 10) {
+          listRounds += 1;
+          const total = narrowList.items.length;
+          const batch = listLeft.slice(0, 8);
+          batch.forEach((a) => listTried.add(a.address));
+          const after = listLeft.length - batch.length;
+          remember();
+          emit(job, 'note', { text: `Walking the rest of the list of ${total} before writing up: ${batch.length} more now, ${after} after that.` });
+          let out;
+          try {
+            out = await handlers.street_view_walk({ stops: batch.map((a) => ({ label: a.address, location: `${a.lat},${a.lng}` })) });
+            emit(job, 'tool', { tool: 'street_view_walk', summary: out.summary, ui: out.ui });
+            noteLooked(out.ui, looked);
+          } catch (err) {
+            out = null;
+          }
+          if (out) {
+            const more = after && handlers.streetViewsLeft() >= 2;
+            messages.push({
+              role: 'user',
+              content: toolUses.map((tu) => ({
+                type: 'tool_result',
+                tool_use_id: tu.id,
+                content: tu.id === submit.id
+                  ? [
+                      { type: 'text', text: `Not accepted yet. ${narrowList.tool} gave you a short list of ${total} places and ${listLeft.length} had not been looked at, so the app walked the next ${batch.length}${after ? ` (${after} still to go)` : ' (the last of them)'}. Compare each frame with the photo. If one clearly matches, confirm it with street_view on its lat,lng and address, then call submit_findings with it as the location. Otherwise call submit_findings again with your findings (add any close ones as "possible")${more ? `, and the app walks the next ${Math.min(8, after)}` : ''}.` },
+                      ...out.content.map((b) => (b.type === 'text' ? { ...b, text: b.text.replace(/\nCompare each frame with the photo\. To confirm the best one in detail, call street_view with its lat,lng\./, '') } : b)),
+                    ]
+                  : 'Not run.',
+              })),
+            });
+            continue;
+          }
+        }
         // Before accepting, walk the short list of candidates nobody has looked at yet.
-        const walk = !walkedShortList && !job.wrapReason && options.streetview ? shortList(submit.input, looked) : [];
+        const walk = !walkedShortList && gatesOpen && options.streetview ? shortList(submit.input, looked) : [];
         if (walk.length && handlers.streetViewsLeft() >= 2) {
           walkedShortList = true;
           remember();
@@ -377,6 +530,14 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
           emit(job, 'tool', { tool: tu.name, summary: out.summary, ui: out.ui });
           noteLooked(out.ui, looked);
           if (out.ui?.kind === 'addresses') for (const a of out.ui.addresses || []) if (!registry.has(a.address)) registry.set(a.address, a);
+          if (out.ui?.kind === 'addresses' && ['buildings', 'trees', 'scan'].includes(out.ui.source)) {
+            const pts = (out.ui.addresses || []).filter((a) => Number.isFinite(a.lat) && Number.isFinite(a.lng));
+            // Only lists that follow the user's own clue (a street or area they named) are walked in
+            // full; a street the assistant guessed gets the assistant's own walks and no more.
+            const ctx = context.toLowerCase();
+            const own = (tu.input?.street && mentionsStreet(tu.input.street, streets)) || (tu.input?.nhood && ctx.includes(String(tu.input.nhood).toLowerCase().trim()));
+            if (own && pts.length && pts.length <= LIST_WALK_MAX) narrowList = { tool: tu.name, items: pts };
+          }
           for (const block of out.content) if (block.type === 'text') harvestUrls(block.text, seen);
           return { type: 'tool_result', tool_use_id: tu.id, content: out.content };
         } catch (err) {
@@ -385,7 +546,7 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
         }
       }),
     );
-    if (usage.searches >= config.maxWebSearches) {
+    if (usage.searches - repeatSearches >= config.maxWebSearches) {
       results.push({ type: 'text', text: 'Note: the web search budget for this case is used up. Work with what you have and submit soon.' });
     }
     if (ignoreReminders.length) {
@@ -395,6 +556,11 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
     messages.push({ role: 'user', content: results });
   }
 
+  // Out of steps: report the last write-up rather than lose the whole run.
+  if (lastSubmit) {
+    emit(job, 'note', { text: 'Reached the step limit; reporting the last write-up as it stood.' });
+    return { findings: mergeCandidates(lastSubmit, earlierCandidates), usage };
+  }
   throw new Error('The agent hit its turn limit without submitting findings.');
 }
 

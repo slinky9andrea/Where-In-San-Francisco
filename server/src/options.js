@@ -7,6 +7,7 @@ export const SEARCH_OPTIONS = {
   streetview: { label: 'Street View', needs: (c) => c.streetView },
   sweeping: { label: 'Street Sweeping' },
   murals: { label: 'Murals / Art' },
+  trees: { label: 'Street Trees' },
 };
 
 // Everything on unless the request says otherwise; a search whose API key is
