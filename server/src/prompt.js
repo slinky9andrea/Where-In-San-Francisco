@@ -42,6 +42,9 @@ export function systemPrompt(options = {}, context = '') {
     if (on('streetview')) {
       steps.push('Scanning a street: when the user names a street (or the evidence points to one) and describes something you could see from the sidewalk, such as a colour ("green houses and storefronts"), an awning, a mural or a turret, call street_scan on that street with look_for before choosing addresses. It shows you the whole street as labelled contact sheets, a few at a time; flag the tiles that match in hits as you go, finish, then check the flagged addresses up close. For a long street (Geary, Mission), scan the stretch that fits with number_from/number_to.');
     }
+    if (options.placephotos && Array.isArray(options.lensPlaces) && options.lensPlaces.length) {
+      steps.push(`Google Lens pointed to a place (${options.lensPlaces.map((t) => `"${t}"`).join('; ')}). If one of these is a likely or possible match, call place_photos with that place's name and address to compare its Google Maps photos with the photo; use it only for places Lens pointed to, at most twice. Mark every photo that matches with place_photo_match (likely or possible); the user only sees the marked ones.`);
+    }
     if (on('murals')) steps.push('Heart sculptures: when the photo shows a heart-shaped sculpture, call hearts_sf with show_photos and compare; each Hearts in SF heart comes with its venue, street address and map point.');
     steps.push('Garages: when the photo shows a garage door, garage art or a painted garage facade, look through sfgarages.com with sf_garages (start with the neighborhood that fits; "here-and-there" covers the rest of the city) and search the web for "garagedoork.sf", an Instagram account of SF garage doors. A match from either tells you where to look; confirm it in Street View.');
     if (on('sfdata')) {

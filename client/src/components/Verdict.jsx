@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { STATUS_COPY, VERIFY_COPY } from '../kinds.js';
+import { PlaceMatches } from './PlaceMatches.jsx';
 
 function CopyBox({ text }) {
   const [copied, setCopied] = useState(false);
@@ -81,7 +82,7 @@ function EarlyLead({ lens, publicImage }) {
   );
 }
 
-export function Verdict({ result, running, error, stoppedError, status, steps, streetViewOn, lens, publicImage }) {
+export function Verdict({ result, running, error, stoppedError, status, steps, streetViewOn, lens, publicImage, placeMatches = [] }) {
   if (error) {
     return (
       <section className="verdict verdict--error" aria-live="polite">
@@ -154,6 +155,7 @@ export function Verdict({ result, running, error, stoppedError, status, steps, s
           />
         </a>
       )}
+      <PlaceMatches matches={placeMatches} compact />
       {loc.notes && <p className="verdict__notes">{loc.notes}</p>}
 
       <p className="verdict__desc">{id.description}</p>

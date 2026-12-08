@@ -39,7 +39,7 @@ function Candidate({ c, streetViewOn }) {
         {c.sv_far && <p className="cand__note">Closest Street View is {c.sv_far} m away; Google has no photo right in front of this address. The view is turned toward it.</p>}
         <p className="cand__links">
           {c.links?.streetView ? (
-            <a href={c.links.streetView} target="_blank" rel="noreferrer">Open Street View</a>
+            <a href={c.links.streetView} target="_blank" rel="noreferrer" title={`Opens facing ${c.address}. Google's label shows the address nearest the camera, which can be across the street.`}>Open Street View</a>
           ) : (
             <span className="muted">No coordinates for Street View</span>
           )}
@@ -91,7 +91,7 @@ export function Candidates({ candidates: all, best, streetViewOn }) {
       <div className="group__head">
         <h2 id="g-candidates">{hasBest ? 'Other candidates' : 'Candidate locations'}</h2>
         <p className="muted">
-          {allOpen.length} to check{hiddenLabel && `, plus ${hiddenLabel}`}. Each one opens in Street View.
+          {allOpen.length} to check{hiddenLabel && `, plus ${hiddenLabel}`}. Each one opens in Street View, turned toward the address. Google's address label in the corner names the house nearest the camera, which is often the one across the street.
           {(more > 0 || listed.length > 0) && (
             <>
               {' '}
@@ -137,7 +137,7 @@ function Row({ c, best, rank }) {
       )}
       {(c.fits || c.street_view_note) && <p className="loc-row__why">{[c.fits, c.street_view_note].filter(Boolean).map((t) => t.trim().replace(/([^.!?])$/, '$1.')).join(' ')}</p>}
       <p className="loc-row__links">
-        {c.links?.streetView ? <a href={c.links.streetView} target="_blank" rel="noreferrer">Street View</a> : <span className="muted">No Street View point</span>}
+        {c.links?.streetView ? <a href={c.links.streetView} target="_blank" rel="noreferrer" title={`Opens facing ${c.address}. Google's label shows the address nearest the camera, which can be across the street.`}>Street View</a> : <span className="muted">No Street View point</span>}
         {c.links?.maps && <a href={c.links.maps} target="_blank" rel="noreferrer">Google Maps</a>}
       </p>
     </li>
@@ -180,7 +180,7 @@ export function AllLocations({ candidates: all, best }) {
     <section className="group all-locs" aria-labelledby="g-all-locs">
       <div className="group__head">
         <h2 id="g-all-locs">All locations considered</h2>
-        <p className="muted">{list.length} in total. Each one opens in Street View or Google Maps.</p>
+        <p className="muted">{list.length} in total. Each one opens in Street View or Google Maps. Street View opens turned toward the address; Google's label in the corner names the house nearest the camera, which is often across the street.</p>
       </div>
       {open.length > 0 && (
         <>

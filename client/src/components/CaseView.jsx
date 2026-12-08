@@ -5,6 +5,7 @@ import { Verdict } from './Verdict.jsx';
 import { Progress } from './Progress.jsx';
 import { Candidates, AllLocations } from './Candidates.jsx';
 import { Gallery } from './Gallery.jsx';
+import { PlaceMatches } from './PlaceMatches.jsx';
 import { RunningBanner } from './StopControl.jsx';
 import { LensWidget, VisionWidget, StreetViewWidget, EvidenceGroups, SourcesChecked, NextSteps } from './Widgets.jsx';
 
@@ -20,6 +21,7 @@ const initial = {
   streetViews: [],
   crops: [],
   gallery: [],
+  placeMatches: [],
   result: null,
   usage: null,
   error: null,
@@ -58,7 +60,9 @@ function reducer(state, evt) {
       if (evt.ui?.kind === 'street_view') next.streetViews = [...state.streetViews, evt.ui];
       if (evt.ui?.kind === 'street_view_walk') next.streetViews = [...state.streetViews, ...(evt.ui.frames || [])];
       if (evt.ui?.kind === 'crop') next.crops = [...state.crops, evt.ui];
-      const pics = evt.ui?.kind === 'gallery' ? evt.ui : evt.ui?.gallery;
+      if (evt.ui?.kind === 'place_match' && evt.ui.match) next.placeMatches = [...state.placeMatches.filter((m) => m.id !== evt.ui.match.id), evt.ui.match];
+      // Matching Google Maps photos sit in the best-answer card, not the gallery further down.
+      const pics = evt.ui?.kind === 'gallery' ? evt.ui : evt.ui?.kind === 'place_match' ? null : evt.ui?.gallery;
       if (pics?.items?.length) next.gallery = [...state.gallery, ...pics.items.map((it) => ({ ...it, group: pics.group }))];
       return next;
     }
@@ -175,8 +179,11 @@ export default function CaseView({ id, capabilities }) {
           streetViewOn={streetViewOn}
           lens={state.lens}
           publicImage={publicImage}
+          placeMatches={state.placeMatches}
         />
       </section>
+
+      {!r && <PlaceMatches matches={state.placeMatches} />}
 
       {r && <Candidates candidates={r.candidates} best={r.location} streetViewOn={streetViewOn} />}
 

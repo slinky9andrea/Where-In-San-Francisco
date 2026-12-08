@@ -4,10 +4,10 @@ import { optionLabels } from './options.js';
 import { emit, finishJob } from './jobs.js';
 import { resolveReddit } from './reddit.js';
 import { downloadImage, prepareImage } from './image.js';
-import { runLens, lensForModel, placeLeads } from './lens.js';
+import { runLens, lensForModel, placeLeads, namedPlaces } from './lens.js';
 import { runVision, visionForModel } from './vision.js';
 import { runAgent, harvestUrls } from './agent.js';
-import { ignoreList } from './instructions.js';
+import { ignoreList, ignoredIn } from './instructions.js';
 import { mapsLinks, geocode } from './tools.js';
 import { frontView, houseNumber } from './frontage.js';
 
@@ -139,8 +139,20 @@ export async function runCase(job, { upload, redditUrl, context, includeComments
     ];
     if (context) harvestUrls(context, seen);
 
-    const leads = options.lens && !lens.error ? placeLeads(lens).filter((l) => l.strong) : [];
-    const { findings, usage } = await runAgent(job, { firstMessage, image, seen, options, context, leads });
+    // Strong Lens leads, minus any the user told us to ignore ("Ignore 471 29th Street").
+    const ignoredTerms = ignoreList(context).terms;
+    const leads = options.lens && !lens.error ? placeLeads(lens).filter((l) => l.strong && !ignoredIn(`${l.title} ${l.link}`, ignoredTerms).length) : [];
+    // Google Maps place photos are only offered when Lens points to a place: a knowledge-graph
+    // entry or a match whose title names a San Francisco place (not one the user said to ignore).
+    const lensPlaces = options.lens && !lens.error && !lens.skipped && config.mapsKey
+      ? [...new Set([
+          ...(lens.knowledgeGraph || []).map((k) => k.title),
+          ...placeLeads(lens).map((l) => l.title),
+          ...namedPlaces(lens),
+        ].filter((t) => t && !ignoredIn(t, ignoredTerms).length))].slice(0, 6)
+      : [];
+    const agentOptions = lensPlaces.length ? { ...options, placephotos: true, lensPlaces } : options;
+    const { findings, usage } = await runAgent(job, { firstMessage, image, seen, options: agentOptions, context, leads });
     const normalized = normalizeFindings(findings);
     const spots = job.events
       .filter((e) => e.type === 'tool' && (e.ui?.kind === 'street_view' || e.ui?.kind === 'street_view_walk'))
@@ -299,6 +311,29 @@ export function addRegistryRest(candidates, registry = []) {
 // coordinates are geocoded (when a Maps key is set) so Street View can open there.
 const AIM_CAP = 400;
 
+// A Google Maps search for a named place ("Balboa Skatepark, 2096 San Jose Ave"), so the link
+// opens Google's entry for it; null for a plain address, which gets a pin at its coordinates.
+const DESCRIBES = /\b(corner|between|near|across|side|block|units?|possible|likely|lot|area|e\.g|built|stor(y|ies)|listed|walked)\b|\d/i;
+export function placeSearchUrl(x = {}) {
+  const text = String(x.address || x.name || '');
+  const paren = (text.match(/\(([^)]*)\)/) || [])[1] || '';
+  const outside = text.replace(/\s*\(.*?\)\s*/g, ' ').replace(/,?\s*San Francisco\b.*$/i, '').replace(/\s+/g, ' ').trim();
+  const first = paren.split(/[,;]/)[0].trim();
+  let name = '';
+  let addr = '';
+  if (x.name && !DESCRIBES.test(x.name)) {
+    name = x.name;
+    addr = houseNumber(outside) != null ? outside : '';
+  } else if (outside && houseNumber(outside) == null && !/^\d/.test(outside) && !/\b(houses?|addresses|buildings|homes)\b/i.test(outside)) {
+    name = outside; // "SoMa West Skatepark, 1712 Duboce Ave", "Crocker Amazon Playground, Moscow St & Geneva Ave"
+  } else if (first && !DESCRIBES.test(first) && !/\b(built|stor(y|ies)|units?)\b/i.test(paren)) {
+    name = first; // "1361 Potrero Ave (Potrero del Sol Skatepark)"
+    addr = outside;
+  }
+  if (!name) return null;
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([name, addr, 'San Francisco, CA'].filter(Boolean).join(', '))}`;
+}
+
 async function withCandidateLinks(candidates = [], options = {}) {
   let geocodes = 0;
   let aims = 0;
@@ -370,9 +405,9 @@ async function withCandidateLinks(candidates = [], options = {}) {
     }
     cand.links = {
       // A pin at the city's point: Google's own search doesn't know every real address.
-      maps: pinned
+      maps: placeSearchUrl(cand) || (pinned
         ? `https://www.google.com/maps/search/?api=1&query=${cand.lat.toFixed(6)}%2C${cand.lng.toFixed(6)}`
-        : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}`,
+        : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}`),
       streetView,
     };
     return cand;
@@ -397,6 +432,7 @@ async function postProcess(f, seen, spots = [], options = {}, registry = []) {
   }
   if (typeof loc.lat === 'number' && typeof loc.lng === 'number') {
     const links = mapsLinks(loc);
+    links.maps = placeSearchUrl(loc) || links.maps; // a named place opens Google's entry for it
     // Reuse the matching candidate's link, which faces the building.
     const same = out.candidates.find((c) => Number.isFinite(c.lat) && Number.isFinite(c.lng) && metres(c, loc) < 5 && c.links?.streetView);
     if (same) {
@@ -443,6 +479,10 @@ export async function relinkCase(c) {
   // withCandidateLinks sorts by status; the saved list is already in that order.
   r.candidates = await withCandidateLinks(prepped, options);
   const loc = r.location;
+  if (loc) {
+    const named = placeSearchUrl(loc);
+    if (named) loc.links = { ...(loc.links || {}), maps: named };
+  }
   if (loc && Number.isFinite(loc.lat) && Number.isFinite(loc.lng)) {
     const same = r.candidates.find((x) => Number.isFinite(x.lat) && Number.isFinite(x.lng) && metres(x, loc) < 5 && x.links?.streetView);
     if (same) {

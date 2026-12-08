@@ -94,6 +94,32 @@ export const TOOL_DEFS = [
     },
   },
   {
+    name: 'place_photos',
+    description:
+      "Up to 10 Google Maps photos of one named place (owner and visitor photos, as Google picks them), via the Google Places API. Only for a place Google Lens pointed to (a park, business, venue or building named in the Lens results): use it to compare those photos with the user's photo, especially for things Street View can't see from the street (inside a park, a courtyard, an interior wall). Give the place's name plus address or cross streets. Limited to a couple of lookups per case.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'The place as Lens named it, with its address if known, e.g. "Balboa Skatepark, 2096 San Jose Ave".' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'place_photo_match',
+    description:
+      "Mark one Google Maps photo from place_photos (P1, P2, …) as a possible or likely match for the user's photo. Call it once for each photo that shows the same thing (same mural, wall, graffiti, structure), right after place_photos and before submit_findings. Only marked photos are shown to the user, full size with the photographer's name and a link, so don't skip this when a photo matches. Don't mark photos that merely show the same kind of place.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        photo: { type: 'string', description: 'The photo label from place_photos, e.g. "P3".' },
+        verdict: { type: 'string', enum: ['likely', 'possible'], description: 'likely: clearly the same thing; possible: could be, not certain.' },
+        why: { type: 'string', description: 'One short sentence: what matches (e.g. "same Frisko lettering on the bowl wall, top right").' },
+      },
+      required: ['photo', 'verdict', 'why'],
+    },
+  },
+  {
     name: 'hearts_sf',
     description:
       "The Hearts in SF heart sculptures on display in San Francisco (SF General Hospital Foundation, sfghf.org): title, artist, year, venue, street address and map point for each, and their photos as labelled contact sheets (H1, H2…). Use it whenever the photo shows a heart-shaped sculpture. A match gives the exact location. Pass show_photos to compare pictures; near keeps only hearts close to a point.",
@@ -786,6 +812,73 @@ async function findBusinessesTool(input) {
       query: terms.join(', ').toLowerCase(),
       count: list.length,
       addresses: list.map((b) => ({ address: b.address, name: b.name || null, lat: b.lat, lng: b.lng, nhood: b.nhood, source: 'business' })),
+    },
+  };
+}
+
+// ---------- Google Places photos of a place Lens pointed to ----------
+
+async function placePhotosTool(input, ctx, state = { next: 1, byId: new Map() }) {
+  if (!config.mapsKey) return NO_KEY;
+  const query = String(input.query || '').trim();
+  if (!query) throw new Error('Give the place to look up, e.g. "Balboa Skatepark, 2096 San Jose Ave".');
+  const res = await fetch('https://places.googleapis.com/v1/places:searchText', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Key': config.mapsKey,
+      'X-Goog-FieldMask': 'places.id,places.displayName,places.formattedAddress,places.location,places.photos,places.googleMapsUri',
+    },
+    body: JSON.stringify({ textQuery: /san francisco/i.test(query) ? query : `${query}, San Francisco, CA`, maxResultCount: 3, locationBias: { circle: { center: { latitude: 37.7749, longitude: -122.4194 }, radius: 20000 } } }),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    if (res.status === 403) throw new Error('Google refused the Places lookup: Places API (New) is not enabled for this key, or the key is restricted. The user can enable it in Google Cloud Console.');
+    throw new Error(`Google Places answered HTTP ${res.status}: ${body.slice(0, 200)}`);
+  }
+  const places = (await res.json()).places || [];
+  const place = places.find((p) => p.location && p.location.latitude > 37.70 && p.location.latitude < 37.84 && p.location.longitude > -122.52 && p.location.longitude < -122.35);
+  if (!place) return { content: [txt(`Google Places found no place in San Francisco for "${query}".`)], summary: `Place photos: nothing in SF for "${query}"` };
+  const name = place.displayName?.text || query;
+  const photos = (place.photos || []).slice(0, 10);
+  const tiles = await Promise.all(photos.map(async (p, i) => {
+    const img = await fetch(`https://places.googleapis.com/v1/${p.name}/media?maxWidthPx=480&key=${encodeURIComponent(config.mapsKey)}`, { signal: AbortSignal.timeout(20000) })
+      .then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => (b ? Buffer.from(b) : null)).catch(() => null);
+    const credit = (p.authorAttributions || []).map((a) => a.displayName).filter(Boolean).join(', ');
+    return { id: `P${state.next + i}`, img, credit, photoName: p.name, link: p.googleMapsUri || (p.authorAttributions || [])[0]?.uri || null };
+  }));
+  state.next += tiles.length;
+  const lat = place.location.latitude;
+  const lng = place.location.longitude;
+  for (const t of tiles) state.byId.set(t.id, { ...t, img: null, place: name, address: place.formattedAddress || '', lat, lng, mapsUri: place.googleMapsUri || null });
+  const content = [txt(`Google Places: ${name}, ${place.formattedAddress || ''} — ${lat.toFixed(6)},${lng.toFixed(6)}${place.googleMapsUri ? ` — ${place.googleMapsUri}` : ''}\n${tiles.length ? `${tiles.length} photo${tiles.length === 1 ? '' : 's'} (Google picks which; owner and visitor photos):\n${tiles.map((t) => `${t.id}: photo by ${t.credit || 'unknown'}${t.img ? '' : ' (failed to load)'}`).join('\n')}` : 'Google has no photos for this place.'}`)];
+  // The sheets go to the agent only; the case page shows just the photos it marks as matches.
+  for (let k = 0; k < tiles.length; k += 12) content.push(img(await garageSheet(tiles.slice(k, k + 12))));
+  if (tiles.length) content.push(txt('Compare each photo with the user\'s photo. For every photo that shows the same thing (not just the same kind of place), call place_photo_match with its label, "likely" or "possible", and what matches: only marked photos are shown to the user. If one matches, this place is the location: submit it with these coordinates and credit the photo (e.g. "Google Maps photo P3 by …").'));
+  return {
+    content,
+    summary: `Place photos: ${name} (${tiles.filter((t) => t.img).length} Google Maps photo${tiles.length === 1 ? '' : 's'} compared)`,
+  };
+}
+
+async function placePhotoMatchTool(input, ctx, state) {
+  const id = String(input.photo || '').trim().toUpperCase().replace(/^(?!P)/, 'P');
+  const t = state.byId.get(id);
+  if (!t) return { content: [txt(`No Google Maps photo "${input.photo}" in this case. Use a label from place_photos (${[...state.byId.keys()].join(', ') || 'none yet'}).`)], summary: `Place photo match: unknown ${input.photo}` };
+  const verdict = input.verdict === 'likely' ? 'likely' : 'possible';
+  const why = String(input.why || '').trim().slice(0, 300);
+  const buf = await fetch(`https://places.googleapis.com/v1/${t.photoName}/media?maxWidthPx=1600&key=${encodeURIComponent(config.mapsKey)}`, { signal: AbortSignal.timeout(30000) })
+    .then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => (b ? Buffer.from(b) : null)).catch(() => null);
+  const src = buf ? await saveForPage(ctx.jobId, `placematch-${id}`, buf).catch(() => null) : null;
+  const caption = `${id} by ${t.credit || 'a Google Maps user'}: ${verdict} match${why ? ` (${why})` : ''}`;
+  return {
+    content: [txt(`Marked ${id} (${t.place}) as a ${verdict} match${src ? '; the user will see it full size' : ', but the full-size photo failed to load; the user gets the link'}.`)],
+    summary: `Google Maps photo ${id} of ${t.place}: ${verdict} match`,
+    ui: {
+      kind: 'place_match',
+      match: { id, verdict, why, credit: t.credit, link: t.link, place: t.place, address: t.address, lat: t.lat, lng: t.lng, mapsUri: t.mapsUri, src },
+      ...(src ? { gallery: { group: `Google Maps photos of ${t.place} that may match`, items: [{ src, caption, link: t.link }] } } : {}),
     },
   };
 }
@@ -1743,7 +1836,7 @@ async function findAddressesTool(input) {
 // Which tools each search option adds. Tools not listed here are always on.
 export { metresBetween };
 
-const TOOL_OPTION = { hearts_sf: 'murals', area_blocks: 'sfdata', street_scan: 'streetview', street_trees: 'trees', find_buildings: 'sfdata', find_addresses: 'sfdata', find_businesses: 'sfdata', sf_open_data: 'sfdata', street_view: 'streetview', street_view_walk: 'streetview', street_sweeping: 'sweeping', parking_area: 'sweeping', utility_boxes: 'murals', box_designs: 'murals' };
+const TOOL_OPTION = { place_photos: 'placephotos', place_photo_match: 'placephotos', hearts_sf: 'murals', area_blocks: 'sfdata', street_scan: 'streetview', street_trees: 'trees', find_buildings: 'sfdata', find_addresses: 'sfdata', find_businesses: 'sfdata', sf_open_data: 'sfdata', street_view: 'streetview', street_view_walk: 'streetview', street_sweeping: 'sweeping', parking_area: 'sweeping', utility_boxes: 'murals', box_designs: 'murals' };
 
 export function toolDefsFor(options = {}) {
   return TOOL_DEFS.filter((t) => !TOOL_OPTION[t.name] || options[TOOL_OPTION[t.name]]);
@@ -1751,12 +1844,22 @@ export function toolDefsFor(options = {}) {
 
 export function makeHandlers(ctx) {
   let streetViews = 0;
+  let placeLookups = 0;
+  const placePhotoState = { next: 1, byId: new Map() };
   const scanState = { scans: new Map(), pictures: 0 };
   return {
     street_scan: (input) => streetScanTool(input, ctx, scanState),
     area_blocks: areaBlocksTool,
     sf_garages: (input) => sfGaragesTool(input, ctx),
     hearts_sf: (input) => heartsTool(input, ctx),
+    place_photos: async (input) => {
+      if (placeLookups >= config.maxPlaceLookups) {
+        return { content: [txt(`The place-photo limit for this case is used up (${config.maxPlaceLookups} lookups). Work with what you have.`)], summary: 'Place-photo limit reached' };
+      }
+      placeLookups++;
+      return placePhotosTool(input, ctx, placePhotoState);
+    },
+    place_photo_match: (input) => placePhotoMatchTool(input, ctx, placePhotoState),
     streetViewsLeft: () => config.maxStreetViews - streetViews,
     find_addresses: findAddressesTool,
     find_businesses: findBusinessesTool,

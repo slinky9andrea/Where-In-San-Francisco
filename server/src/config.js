@@ -21,6 +21,8 @@ export const config = {
   maxStreetViews: Number(env('MAX_STREET_VIEW_CHECKS', '10')),
   // Pictures a street scan may take per case (Google's Static Street View: 10,000 free a month).
   maxScanPictures: Number(env('MAX_SCAN_PICTURES', '400')),
+  // Google Places lookups (place photos) per case; only offered when Lens points to a place.
+  maxPlaceLookups: Number(env('MAX_PLACE_LOOKUPS', '2')),
   maxWebFetches: Number(env('MAX_WEB_FETCHES', '10')),
   // Spending limits in US dollars for Claude (tokens + web searches).
   caseBudgetUsd: Number(env('CASE_BUDGET_USD', '0.40')),

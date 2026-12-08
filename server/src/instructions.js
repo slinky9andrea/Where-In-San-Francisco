@@ -14,14 +14,46 @@ const STOP = new Set([
 // Very light stemming so "ghosts" matches "ghost" and "pumpkins" matches "pumpkin".
 const stem = (w) => w.toLowerCase().replace(/(ations?|ings?|ies|es|s|ed)$/i, '').slice(0, 8);
 
+// "Ignore 471 29th Street, that is not a match" → "471 29th Street": an aside after a comma
+// ("that is…", "it's…", "which…") or a "because…" explains the instruction; it isn't part of it.
+const trimAside = (p) => p.replace(/,\s*(that|it|it's|which|this|they|as|because|since|he|she|we|i)\b.*$/i, '').replace(/\s+(because|since)\b.*$/i, '').trim();
+
+// "471 29th Street", "1615 Clement St.", "3032-3034 Mission" → an address to drop as a whole.
+const ADDRESS_RE = /^(\d+[A-Za-z]?)(?:\s*-\s*\d+[A-Za-z]?)?\s+(?:([A-Za-z]|1\/2)\s+)?((?:\d+(?:st|nd|rd|th)|[A-Za-z][\w'.-]*)(?:\s+[A-Za-z][\w'.-]*)?)/i;
+const ADDRESS_TERM = '@';
+export const addressTerm = (num, street) => `${ADDRESS_TERM}${num.toLowerCase()} ${String(street).toLowerCase().split(/\s+/)[0]}`;
+
+// Where the user's ignore instructions sit in their note, so other parsing can skip them.
+export function ignoreSpans(context = '') {
+  return [...String(context).matchAll(IGNORE_RE)].map((m) => [m.index, m.index + m[0].length]);
+}
+
 export function ignoreList(context = '') {
   const phrases = [];
   for (const m of String(context).matchAll(IGNORE_RE)) {
-    const p = m[1].trim().replace(/\s+/g, ' ');
+    const p = trimAside(m[1].trim().replace(/\s+/g, ' '));
     if (p) phrases.push(p);
   }
-  const terms = [...new Set(phrases.flatMap((p) => p.split(/[^A-Za-z0-9'-]+/)).filter((w) => w.length >= 3 && !STOP.has(w.toLowerCase())).map(stem))].filter((t) => t.length >= 3);
-  return { phrases, terms };
+  const terms = new Set();
+  for (const p of phrases) {
+    // Each part of a list ("471 29th St and 80 Noe St", "the ghosts, pumpkins and skeletons").
+    for (const part of p.split(/\s*(?:,|\band\b|\bor\b|&)\s*/i).filter(Boolean)) {
+      const a = part.match(ADDRESS_RE);
+      if (a) {
+        terms.add(addressTerm(a[1], a[3])); // the address as a whole, not "29th" or "street" on their own
+        continue;
+      }
+      // An address inside the phrase ("the Lens match of 471 29th St"): the address is what to ignore,
+      // not words like "match" or "Lens" around it.
+      const inner = part.match(/\b(\d+[A-Za-z]?)(?:\s*-\s*\d+[A-Za-z]?)?\s+((?:\d+(?:st|nd|rd|th)|[A-Za-z][\w'.-]*)(?:\s+[A-Za-z][\w'.-]*)?)\s+(?:street|st|avenue|ave|av|boulevard|blvd|way|drive|dr|terrace|ter|place|pl|court|ct|lane|ln|alley|road|rd)\b/i);
+      if (inner) {
+        terms.add(addressTerm(inner[1], inner[2]));
+        continue;
+      }
+      for (const w of part.split(/[^A-Za-z0-9'-]+/)) if (w.length >= 3 && !STOP.has(w.toLowerCase())) terms.add(stem(w));
+    }
+  }
+  return { phrases, terms: [...terms].filter((t) => t.length >= 3) };
 }
 
 // Which ignored terms a piece of text uses.
@@ -29,6 +61,13 @@ export function ignoredIn(text = '', terms = []) {
   if (!terms.length || !text) return [];
   // Returns the words as written in the text, e.g. "Halloween" rather than the stem.
   const found = new Map();
+  // Addresses match as a whole: "471 29th" (any street type after it), not "29th" alone.
+  for (const t of terms.filter((x) => x.startsWith(ADDRESS_TERM))) {
+    const [num, street] = t.slice(1).split(' ');
+    const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = String(text).match(new RegExp(`\\b${esc(num)}(?:\\s*-\\s*\\d+[a-z]?)?\\s+${esc(street)}\\b[^.,;\\n]{0,12}`, 'i'));
+    if (m && !found.has(t)) found.set(t, m[0].trim());
+  }
   for (const w of String(text).split(/[^A-Za-z0-9'-]+/).filter(Boolean)) {
     const st = stem(w);
     if (terms.includes(st) && !found.has(st)) found.set(st, w);
@@ -69,9 +108,13 @@ const LEAD_WORDS = new Set(['on', 'along', 'at', 'near', 'off', 'the', 'this', '
 
 export function streetsIn(context = '') {
   const out = [];
+  const skip = ignoreSpans(context);
   const re = /([A-Za-z0-9][\w'.-]*(?:\s+[A-Za-z][\w'.-]*)?)\s+(street|st|avenue|ave|av|boulevard|blvd|way|drive|dr|terrace|ter|place|pl|court|ct|lane|ln|alley|road|rd)\b\.?/gi;
   for (const m of String(context).matchAll(re)) {
-    const words = m[1].split(/\s+/).filter((w) => !LEAD_WORDS.has(w.toLowerCase()));
+    if (skip.some(([a, b]) => m.index >= a && m.index < b)) continue; // inside "ignore …": not where it is
+    if (/^\s*view\b/i.test(String(context).slice(m.index + m[0].length - (m[0].endsWith('.') ? 1 : 0)))) continue; // "Street View"
+    let words = m[1].split(/\s+/).filter((w) => !LEAD_WORDS.has(w.toLowerCase()));
+    if (words.length > 1 && /^\d+[a-z]?$/i.test(words[0])) words = words.slice(1); // "471 29th Street" → 29th St
     if (!words.length) continue;
     // "not on Market St" is not where it is.
     const before = String(context).slice(Math.max(0, m.index - 12), m.index + m[1].length).toLowerCase();

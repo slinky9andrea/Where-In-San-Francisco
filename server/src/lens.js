@@ -148,10 +148,23 @@ const SF_PLACES = [
   'Glen Park', 'Bernal Heights', 'Potrero Hill', 'Dogpatch', 'Bayview', 'Hunters Point', 'Excelsior', 'Outer Mission', 'Ingleside', 'Sunnyside', 'Diamond Heights',
   'Twin Peaks', 'Corona Heights', 'Buena Vista', 'Inner Richmond', 'Outer Richmond', 'Richmond District', 'Inner Sunset', 'Outer Sunset', 'Sunset District',
   'Parkside', 'West Portal', 'Forest Hill', "St. Francis Wood", 'Sea Cliff', 'Lands End', 'Golden Gate Park', 'Panhandle', 'Tenderloin', 'SoMa', 'South Beach',
-  'Rincon Hill', 'Union Square', 'Embarcadero', 'Fisherman', 'Lombard', 'Liberty Hill', 'Lower Haight', 'Upper Market', 'Dolores Heights', 'Mount Davidson',
+  'Rincon Hill', 'Balboa Park', 'McLaren Park', 'Glen Canyon', 'Stern Grove', 'Bernal Hill', 'Crissy Field', 'Ocean Beach', 'Union Square', 'Embarcadero', 'Fisherman', 'Lombard', 'Liberty Hill', 'Lower Haight', 'Upper Market', 'Dolores Heights', 'Mount Davidson',
 ];
 const PLACE_RE = new RegExp(`\\b(${SF_PLACES.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\b`, 'i');
 const STREET_IN_TITLE = /\b((?:[A-Z][a-z]+|\d+(?:st|nd|rd|th))(?:\s[A-Z][a-z]+)?\s(?:Street|St\.?|Avenue|Ave\.?|Boulevard|Blvd\.?|Terrace|Way))(?=\W|$)/;
+
+// Lens titles that name a specific place ("Balboa Park Skatepark", "Tartine Bakery"), for the
+// Google Maps place-photo lookup; Google's own search, limited to San Francisco, checks it exists.
+const NAMED_PLACE_RE = /\b((?:[A-Z][\w'’&.-]*\s+){1,5}(?:Skate\s?park|Skate Plaza|Park|Playground|Plaza|Square|Garden|Gardens|Museum|Church|Cathedral|Temple|School|Library|Center|Centre|Hotel|Bar|Cafe|Café|Coffee|Bakery|Restaurant|Theater|Theatre|Market|Stadium|Pier|Bowl|Field|Club|Gallery|Studio|Hall|Station|Tavern|Saloon|Pub|Brewery|Shop|Store))\b/;
+export function namedPlaces(lens) {
+  if (!lens || lens.skipped || lens.error) return [];
+  const out = [];
+  for (const m of [...(lens.exactMatches || []), ...(lens.visualMatches || [])].slice(0, 12)) {
+    const hit = (m.title || '').match(NAMED_PLACE_RE)?.[1]?.trim();
+    if (hit && !/reddit\.com/i.test(m.link || '') && !out.includes(hit)) out.push(hit);
+  }
+  return out.slice(0, 6);
+}
 
 export function placeLeads(lens) {
   if (!lens || lens.skipped || lens.error) return [];

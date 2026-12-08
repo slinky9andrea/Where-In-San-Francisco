@@ -221,7 +221,12 @@ export async function frontView({ address, lat, lng }) {
     try {
       const front = await frontagePoint(street, point);
       if (front && front.dist < 120) {
-        const pano = await closestGooglePano(front, front.dir);
+        // Aim a few metres off the centreline toward the house, so that where Google has
+        // pictures from both lanes, the one on the house's side wins: it's closer to the
+        // house, and Google labels a picture with the address nearest the camera.
+        const k = front.dist > 0 ? Math.min(5, front.dist * 0.4) / front.dist : 0;
+        const spot = { ...front, lat: front.lat + (point.lat - front.lat) * k, lng: front.lng + (point.lng - front.lng) * k };
+        const pano = await closestGooglePano(spot, front.dir);
         if (pano) {
           return done({ pano, heading: bearing(pano, point), target: point, front, method: 'frontage' });
         }
