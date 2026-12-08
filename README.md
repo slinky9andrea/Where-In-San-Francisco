@@ -84,3 +84,7 @@ gh repo create slinky9andrea/Where-In-San-Francisco --private --source . --push
 ```
 
 `.env` and `server/data/` are git-ignored, so keys and photos stay local.
+
+## Credit
+
+Vibe-coded with Claude Opus 5.5 Medium, 2026
