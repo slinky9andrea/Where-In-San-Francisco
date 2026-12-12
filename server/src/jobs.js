@@ -74,7 +74,10 @@ export function subscribe(job, res) {
     'Cache-Control': 'no-cache',
     Connection: 'keep-alive',
   });
-  for (const evt of job.events) res.write(`data: ${JSON.stringify(evt)}\n\n`);
+  // The case's opening event also carries what the user asked (link, file name, instructions),
+  // so older saved cases show their prompt too.
+  const asked = job.input ? { redditUrl: job.input.redditUrl || null, fileName: job.input.fileName || null, context: job.input.context || null, includeComments: Boolean(job.input.includeComments), options: job.input.options || null } : null;
+  for (const evt of job.events) res.write(`data: ${JSON.stringify(evt.type === 'case' && asked ? { ...evt, input: asked } : evt)}\n\n`);
   if (job.status !== 'running') {
     res.end();
     return;

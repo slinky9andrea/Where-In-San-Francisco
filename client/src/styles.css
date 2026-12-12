@@ -1874,3 +1874,15 @@ body {
   .place-matches--compact .badge--likely { background: #1f4d2f; color: #c8f0d5; }
   .place-matches--compact .badge--possible { background: #574011; color: #fbe6b0; }
 }
+
+/* The prompt the case was started with */
+.case-prompt { margin-top: 28px; }
+.case-prompt .group__head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.case-prompt__list { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0; font-size: 14px; }
+.case-prompt__list dt { color: var(--muted); }
+.case-prompt__list dd { margin: 0; overflow-wrap: anywhere; }
+.case-prompt__text { white-space: pre-wrap; }
+@media (max-width: 600px) { .case-prompt__list { grid-template-columns: 1fr; } .case-prompt__list dd { margin-bottom: 8px; } }
+
+/* Note on the street-tree × building cross-reference */
+.all-locs__xref { margin: 4px 0 8px; padding: 8px 12px; border-left: 3px solid var(--accent, #c8a24a); background: color-mix(in srgb, currentColor 5%, transparent); font-size: 14px; }

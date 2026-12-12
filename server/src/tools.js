@@ -76,6 +76,8 @@ export const TOOL_DEFS = [
       properties: {
         number: { type: 'string', description: 'House number, digits only, e.g. "44". Leave out when using block.' },
         unit: { type: 'string', description: 'A unit, e.g. "A", to list buildings that have it. Needs street, nhood or near.' },
+        number_ends: { type: 'string', description: 'Every address whose house number ends in these digits, e.g. "1" for 1, 11, 21, 451… (the user says "the number ends in 1"). Needs street, nhood or zip; don\'t pass number with it.' },
+        around: { type: 'string', description: 'When you pull the block or neighbours of a lead you are checking, the lead\'s address, e.g. "2311 42nd Ave". The case page then labels the list as its neighbours rather than as matches.' },
         block: { type: 'number', description: 'Hundred block, e.g. 800 for "the 800 block". Needs street.' },
         number_from: { type: 'number', description: 'Optional range start instead of block, e.g. 840. Needs street.' },
         number_to: { type: 'number', description: 'Optional range end (inclusive), e.g. 860.' },
@@ -197,6 +199,7 @@ export const TOOL_DEFS = [
         built_to: { type: 'number', description: 'Latest year built, e.g. 1925.' },
         block: { type: 'number', description: 'Hundred block on the street, e.g. 400.' },
         number_from: { type: 'number' },
+        number_ends: { type: 'string', description: 'Only buildings whose house number ends in these digits, e.g. "1" for 1, 11, 21, 451… Use it when the user says the number ends in a digit.' },
         number_to: { type: 'number' },
         nhood: { type: 'string', description: 'Neighborhood fragment, e.g. "Inner Richmond".' },
         near: {
@@ -245,6 +248,7 @@ export const TOOL_DEFS = [
           description: 'Keep only addresses within radius_m of this point, nearest first.',
         },
         min_count: { type: 'number', description: 'At least this many matching trees at the address (e.g. 2 for "two palms"). Default 1.' },
+        include_rows: { type: 'boolean', description: 'Keep addresses with 8 or more matching trees (boulevard medians, parks, school grounds). Off by default, since a house has a tree or two in front.' },
         limit: { type: 'number', description: 'How many to show you (default 60, max 200). The case page gets all of them.' },
       },
       required: ['kinds'],
@@ -418,7 +422,7 @@ export const TOOL_DEFS = [
               lat: { type: 'number' },
               lng: { type: 'number' },
               heading: { type: 'number', description: 'Compass heading from the street that faces the subject, if known.' },
-              status: { type: 'string', enum: ['confirmed', 'likely', 'possible', 'ruled_out', 'unchecked'] },
+              status: { type: 'string', enum: ['confirmed', 'likely', 'possible', 'ruled_out', 'unchecked'], description: 'ruled_out for anything that doesn\'t fit the user\'s request (e.g. not a school when they asked for schools, a business when they asked for homes, the wrong house number), even if you never looked at it in Street View. unchecked only for places that fit the request but that you couldn\'t look at.' },
               fits: { type: 'string', description: 'Which clues this candidate matches (number, street, neighborhood, style…).' },
               street_view_note: { type: 'string', description: 'What Street View showed, or why it was ruled out. Empty if not checked.' },
             },
@@ -778,7 +782,20 @@ async function sfOpenData({ action, q, dataset_id, where, select, limit = 15 }) 
   if (q) params.set('$q', q);
   if (where) params.set('$where', where);
   if (select) params.set('$select', select);
-  const rows = await fetchJson(`https://${domain}/resource/${dataset_id}.json?${params}`, { headers });
+  let rows;
+  try {
+    rows = await fetchJson(`https://${domain}/resource/${dataset_id}.json?${params}`, { headers });
+  } catch (err) {
+    // A guessed column name: hand back the real ones so the next query works, instead of failing.
+    const bad = /no-such-column; No such column: ([\w:@-]+)/.exec(String(err.message));
+    if (!bad) throw err;
+    const view = await fetchJson(`https://${domain}/api/views/${dataset_id}.json`, { headers }).catch(() => null);
+    const cols = (view?.columns || []).map((c) => c.fieldName).filter((c) => c && !c.startsWith(':'));
+    return {
+      content: [txt(`Dataset ${dataset_id} has no column "${bad[1]}". Its columns are: ${cols.join(', ') || '(unknown; use action "search" to see them)'}. Fix the query and try again.`)],
+      summary: `DataSF ${dataset_id}: no column "${bad[1]}", gave the agent the real column names`,
+    };
+  }
   const json = JSON.stringify(rows, null, 1);
   return {
     content: [txt(`${rows.length} rows from https://${domain}/resource/${dataset_id}.json?${params}\n${json.length > 12000 ? `${json.slice(0, 12000)}…[truncated]` : json}`)],
@@ -1267,6 +1284,7 @@ async function findBuildingsTool(input) {
     input.nhood && `neighborhood ${input.nhood}`,
     input.block != null && `${input.block} block`,
     input.number_from != null && `numbers ${input.number_from}–${input.number_to ?? Number(input.number_from) + 99}`,
+    input.number_ends && `house number ending in ${String(input.number_ends).replace(/\D/g, '')}`,
     kinds.length && kinds.map((k) => BUILDING_KINDS[k].label.toLowerCase()).join(' or '),
     (input.stories_min != null || input.stories_max != null) && `stories ${input.stories_min ?? '?'}–${input.stories_max ?? '?'}`,
     (input.units_min != null || input.units_max != null) && `units ${input.units_min ?? 0}–${input.units_max ?? '?'}`,
@@ -1286,7 +1304,7 @@ async function findBuildingsTool(input) {
       kind: 'addresses',
       source: 'buildings',
       count: list.length,
-      addresses: list.slice(0, 3000).map((b) => ({ address: b.address, name: describeBuilding(b), lat: b.lat, lng: b.lng, nhood: b.nhood || null, source: 'buildings' })),
+      addresses: list.slice(0, 3000).map((b) => ({ address: b.address, range: b.range || null, name: describeBuilding(b), lat: b.lat, lng: b.lng, nhood: b.nhood || null, source: 'buildings' })),
     },
   };
 }
@@ -1294,7 +1312,12 @@ async function findBuildingsTool(input) {
 // ---------- street trees ----------
 
 async function streetTreesTool(input) {
-  const { list, trees, terms, source } = await findTrees({ ...input, kinds: input.kinds || (input.kind ? [input.kind] : []), metresBetween });
+  const found = await findTrees({ ...input, kinds: input.kinds || (input.kind ? [input.kind] : []), metresBetween });
+  const { trees, terms, source } = found;
+  // Dozens of the same tree at one address are a boulevard median, a park or school grounds, not a front yard.
+  const ROW = 8;
+  const rows = input.include_rows ? [] : found.list.filter((a) => a.count >= ROW);
+  const list = input.include_rows ? found.list : found.list.filter((a) => a.count < ROW);
   const max = Math.min(200, Math.max(1, Number(input.limit) || 60));
   const shown = list.slice(0, max);
   const filters = [
@@ -1307,7 +1330,8 @@ async function streetTreesTool(input) {
   const what = (input.kinds || [input.kind]).filter(Boolean).join(' / ');
   const lines = shown.map((a, i) => `${i + 1}. ${a.address} — ${a.trees}${a.nhood ? ` — ${a.nhood}` : ''}${a.lat != null ? ` — ${a.lat.toFixed(6)},${a.lng.toFixed(6)}` : ''}${a.dist != null ? ` — ${a.dist} m away` : ''}`);
   const head = `${list.length} address${list.length === 1 ? '' : 'es'} with street trees matching "${what}" in front${filters.length ? ` (${filters.join(', ')})` : ''}, from ${trees} matching tree${trees === 1 ? '' : 's'} (species matched: ${terms.join(', ').toLowerCase()}). Source: ${source}`;
-  const tail = list.length > shown.length ? `\n…and ${list.length - shown.length} more (all on the user's case page).` : '';
+  const tail = (list.length > shown.length ? `\n…and ${list.length - shown.length} more (all on the user's case page).` : '')
+    + (rows.length ? `\nLeft out ${rows.length} address${rows.length === 1 ? '' : 'es'} with ${ROW}+ matching trees each (boulevard medians, parks, school grounds, e.g. ${rows.slice(0, 3).map((a) => a.address).join('; ')}). Pass include_rows to keep them.` : '');
   const advice = list.length
     ? '\nThe inventory lists street trees only (sidewalk and right-of-way). Front-yard trees are often missing, so rank these hits first but keep the other candidates. Compare the species with the photo (fan palm vs. date palm, trunk height) and check the best in Street View.'
     : '\nNo street trees of that kind matched. The trees in the photo may be in a front yard, which the inventory usually leaves out, so this does not rule out any address.';
@@ -1494,15 +1518,21 @@ export function numberRange({ number, block, number_from, number_to }) {
   return null;
 }
 
-export async function findAddresses({ number, block, number_from, number_to, suffix, street, nhood, zip, near, per_block, limit = 80 }) {
+export async function findAddresses({ number, block, number_from, number_to, number_ends, suffix, street, nhood, zip, near, per_block, limit = 80 }) {
+  const ends = String(number_ends ?? '').replace(/\D/g, '');
   const frag = street ? street.toUpperCase().replace(STREET_SUFFIX, '').replace(/[^A-Z0-9 ]/g, '').trim() : '';
   let range = numberRange({ number, block, number_from, number_to });
+  if (!range && ends) {
+    // Every number ending in these digits, in a street, neighbourhood or ZIP.
+    if (!frag && !nhood && !(zip && /^\d{5}$/.test(zip))) throw new Error('number_ends needs a street, a neighborhood (nhood) or a ZIP to look in.');
+    range = { from: 0, to: 99999, ends };
+  }
   if (!range) {
     // A street on its own: the whole street, sampled one address per block.
     if (!frag) throw new Error('Give a house number, a street (to get one address per block along it), or a street plus a block (e.g. block 800) or a number range.');
     range = { from: 0, to: 99999, whole: true };
   }
-  if (range.exact == null && !frag) throw new Error('A block or range search needs a street, e.g. street "Cole".');
+  if (range.exact == null && !frag && !range.ends) throw new Error('A block or range search needs a street, e.g. street "Cole".');
   const extra = [];
   if (frag) extra.push(`upper(street_name) like '%${soqlStr(frag)}%'`);
   if (nhood) extra.push(`upper(nhood) like '%${soqlStr(nhood.toUpperCase())}%'`);
@@ -1517,7 +1547,7 @@ export async function findAddresses({ number, block, number_from, number_to, suf
     } catch {
       res = await queryAddressRegistry([`address_number='${range.exact}'`, ...extra].join(' AND '));
     }
-  } else if (range.whole) {
+  } else if (range.whole || range.ends) {
     // Every row on the street (one per unit, so a long street runs to thousands).
     res = await queryAddressRegistry(extra.join(' AND '));
     for (let offset = 3000; res.rows.length === offset && offset < 30000; offset += 3000) {
@@ -1537,7 +1567,7 @@ export async function findAddresses({ number, block, number_from, number_to, suf
   const hi = range.exact ?? range.to;
   let rows = res.rows.filter((r) => {
     const v = parseInt(r.address_number, 10);
-    return Number.isFinite(v) && v >= lo && v <= hi;
+    return Number.isFinite(v) && v >= lo && v <= hi && (!ends || String(v).endsWith(ends));
   });
   // "Cole" also matches "Coleridge": when the exact street exists, keep only it.
   if (frag) {
@@ -1792,14 +1822,38 @@ async function parkingAreaTool(input) {
   };
 }
 
-async function findAddressesTool(input) {
+async function findAddressesTool(input, ctx = {}) {
   if (input.unit && !input.number && input.block == null && input.number_from == null) return unitTool(input);
-  const { list, shown, source, range, streetTotal } = await findAddresses(input);
+  let { list, shown, source, range, streetTotal } = await findAddresses(input);
+  // The user asked for homes only: keep the addresses the Assessor's roll lists as homes (not shops,
+  // offices, hotels or a shop with flats above); the address registry itself doesn't know a building's use.
+  let homesNote = '';
+  if (ctx.homesOnly && list.length && (input.street || input.nhood || input.near)) {
+    try {
+      const { list: homes } = await findBuildings({ street: input.street, nhood: input.nhood, near: input.near, kinds: ['residential'], homes_only: true, number_ends: input.number_ends, metresBetween });
+      const byNumber = (a) => homes.some((b) => {
+        const pa = addrParts(a.address);
+        const pb = addrParts(b.range ? `${b.range} ${b.address.replace(/^\d+[A-Z]?\s+/i, '')}` : b.address);
+        return pa && pb && pa.street === pb.street && pa.lo >= pb.lo && pa.lo <= pb.hi;
+      });
+      const before = list.length;
+      list = list.filter((a) => byNumber(a));
+      shown = shown.filter((a) => list.includes(a));
+      homesNote = `\nHomes only, as the user asked: left out ${before - list.length} of ${before} addresses that the Assessor's roll doesn't list as homes (shops, offices, hotels, shops with flats above, or no residential record).`;
+    } catch (err) {
+      homesNote = `\n(The user wants homes only, but the homes check failed: ${err.message}. Skip any address whose Street View shows a business.)`;
+    }
+  }
   const filters = ['street', 'nhood', 'zip'].filter((k) => input[k]).map((k) => `${k}=${input[k]}`);
   if (input.near) filters.push(`within ${input.near.radius_m || (range.exact == null ? 400 : 800)} m of ${input.near.lat},${input.near.lng}`);
   const sampled = range.whole || input.per_block;
+  // A block or the neighbours pulled around a lead, not a list matched on the user's clues.
+  const nearby = !sampled && range.exact == null && Boolean(input.around || input.near);
+  const nearbyLabel = input.around ? `near ${String(input.around).trim().slice(0, 60)}` : `${range.from}–${range.to}${input.street ? ` ${input.street}` : ''}`;
   const what = range.exact != null
     ? `numbered ${range.exact}${input.suffix ? ` ${input.suffix}` : ''}`
+    : range.ends
+      ? `with a house number ending in ${range.ends}`
     : range.whole
       ? `along the whole street, one per block (of ${streetTotal} addresses)`
       : `numbered ${range.from}–${range.to}${sampled ? `, one per block (of ${streetTotal} addresses)` : ''}`;
@@ -1814,11 +1868,11 @@ async function findAddressesTool(input) {
     ? `\nOdd and even numbers are on opposite sides of the street. ${input.near ? 'Walk the nearest ones first' : 'If a source gives a point, search again with near so the list is nearest-first'}: pass up to 8 of these lat,lng to street_view_walk.`
     : '';
   return {
-    content: [txt(`${head}\n${lines.join('\n')}${tail}${hint}`)],
+    content: [txt(`${head}${homesNote}\n${lines.join('\n')}${tail}${hint}`)],
     summary: `Found ${list.length} addresses ${what}${filters.length ? ` (${filters.join(', ')})` : ''}`,
     ui: {
       kind: 'addresses',
-      ...(sampled ? { source: 'street', query: input.street } : {}),
+      ...(sampled ? { source: 'street', query: input.street } : nearby ? { source: 'nearby', query: nearbyLabel } : {}),
       number: range.exact != null ? String(range.exact) : range.whole ? 'street' : `${range.from}–${range.to}`,
       count: list.length,
       // All of them, not just the ones shown to the assistant, so the case page has the complete list.
@@ -1827,7 +1881,7 @@ async function findAddressesTool(input) {
         lat: a.lat,
         lng: a.lng,
         nhood: a.nhood,
-        ...(sampled ? { source: 'street', name: `${a.block} block` } : {}),
+        ...(sampled ? { source: 'street', name: `${a.block} block` } : nearby ? { source: 'nearby', name: nearbyLabel } : {}),
       })),
     },
   };
@@ -1842,10 +1896,64 @@ export function toolDefsFor(options = {}) {
   return TOOL_DEFS.filter((t) => !TOOL_OPTION[t.name] || options[TOOL_OPTION[t.name]]);
 }
 
+// ---------- cross-reference: street trees × buildings ----------
+
+const XREF_SUFFIX = [[/\b(STREET|ST)\.?$/, 'ST'], [/\b(AVENUE|AVE|AV)\.?$/, 'AVE'], [/\b(BOULEVARD|BLVD)\.?$/, 'BLVD'], [/\b(TERRACE|TER)\.?$/, 'TER'], [/\b(PLACE|PL)\.?$/, 'PL'], [/\b(COURT|CT)\.?$/, 'CT'], [/\b(DRIVE|DR)\.?$/, 'DR'], [/\b(LANE|LN)\.?$/, 'LN'], [/\b(ROAD|RD)\.?$/, 'RD'], [/\b(HIGHWAY|HWY)\.?$/, 'HWY']];
+export function addrParts(a = '') {
+  const s = String(a).replace(/\s*\(.*?\)\s*/g, ' ').replace(/,.*$/, '').replace(/\s+(#|UNIT\b|APT\b).*$/i, '').toUpperCase().replace(/\s+/g, ' ').trim();
+  const m = /^(\d+)[A-Z]?(?:\s*[-–]\s*(\d+)[A-Z]?)?\s+(.+)$/.exec(s);
+  if (!m) return null;
+  let street = m[3].replace(/\b0+(\d)/g, '$1');
+  for (const [re, to] of XREF_SUFFIX) if (re.test(street)) { street = street.replace(re, to); break; }
+  return { lo: Number(m[1]), hi: m[2] ? Math.max(Number(m[1]), Number(m[2])) : Number(m[1]), street };
+}
+
+// Tree addresses that are also buildings on the other list (same street, number inside the lot's range).
+export function crossReference(trees = [], buildings = []) {
+  const byStreet = new Map();
+  for (const b of buildings) {
+    const p = addrParts(b.range ? `${b.range} ${b.address.replace(/^\d+[A-Z]?\s+/i, '')}` : b.address);
+    if (!p) continue;
+    if (!byStreet.has(p.street)) byStreet.set(p.street, []);
+    byStreet.get(p.street).push({ ...p, b });
+  }
+  const out = [];
+  const seen = new Set();
+  for (const t of trees) {
+    const p = addrParts(t.address);
+    if (!p) continue;
+    const hit = (byStreet.get(p.street) || []).find((x) => p.lo >= x.lo && p.lo <= x.hi);
+    if (!hit || seen.has(hit.b.address)) continue;
+    seen.add(hit.b.address);
+    out.push({ address: hit.b.address, name: `${t.name || 'street tree'}; ${hit.b.name || 'building'}`, lat: hit.b.lat ?? t.lat, lng: hit.b.lng ?? t.lng, nhood: hit.b.nhood || t.nhood || null, source: 'both' });
+  }
+  return out;
+}
+
+function crossText(both, trees, buildings) {
+  if (both.length) {
+    return `Cross-reference: ${both.length} address${both.length === 1 ? ' is' : 'es are'} on both lists (matching street trees in front AND a building that fits). These are the strongest candidates: check them in Street View first (street_view_walk, 8 at a time) before anything else, and list them first in your findings.\n${both.slice(0, 80).map((a, i) => `${i + 1}. ${a.address} — ${a.name}${a.lat != null ? ` — ${a.lat.toFixed(6)},${a.lng.toFixed(6)}` : ''}`).join('\n')}${both.length > 80 ? `\n…and ${both.length - 80} more (all on the user's case page).` : ''}`;
+  }
+  return `Cross-reference: none of the ${trees.length} street-tree addresses is among the ${buildings.length} buildings that fit. The tree list covers sidewalk trees only, so a front-yard tree or clipped shrub is usually not in it: don't rely on the tree list. Fall back to the building list: walk those that fit best (street_scan along their streets, or street_view_walk), starting nearest any Lens or other lead. Don't switch to the neighbours of a weak lead unless that block is on the building list. Tell the user in your findings that the two lists didn't overlap.`;
+}
+
 export function makeHandlers(ctx) {
   let streetViews = 0;
   let placeLookups = 0;
   const placePhotoState = { next: 1, byId: new Map() };
+  // The latest street-tree and building lists; once both exist, every new one is cross-referenced.
+  const lists = { trees: null, buildings: null };
+  const withCross = (kind, fn) => async (input) => {
+    const out = await fn(input);
+    if (out.ui?.kind !== 'addresses') return out;
+    lists[kind] = out.ui.addresses || [];
+    if (!lists.trees || !lists.buildings) return out;
+    const both = crossReference(lists.trees, lists.buildings);
+    out.content.push(txt(crossText(both, lists.trees, lists.buildings)));
+    out.summary += ` — ${both.length ? `${both.length} on both the tree and building lists` : 'no overlap with the ' + (kind === 'trees' ? 'building' : 'tree') + ' list'}`;
+    out.ui = { ...out.ui, both: both.length, addresses: [...both, ...out.ui.addresses] };
+    return out;
+  };
   const scanState = { scans: new Map(), pictures: 0 };
   return {
     street_scan: (input) => streetScanTool(input, ctx, scanState),
@@ -1861,10 +1969,10 @@ export function makeHandlers(ctx) {
     },
     place_photo_match: (input) => placePhotoMatchTool(input, ctx, placePhotoState),
     streetViewsLeft: () => config.maxStreetViews - streetViews,
-    find_addresses: findAddressesTool,
+    find_addresses: (input) => findAddressesTool(input, ctx),
     find_businesses: findBusinessesTool,
-    find_buildings: findBuildingsTool,
-    street_trees: streetTreesTool,
+    find_buildings: withCross('buildings', (input) => findBuildingsTool(ctx.homesOnly ? { ...input, homes_only: true } : input)),
+    street_trees: withCross('trees', streetTreesTool),
     street_sweeping: streetSweepingTool,
     parking_area: parkingAreaTool,
     utility_boxes: (input) => utilityBoxesTool(input, ctx),

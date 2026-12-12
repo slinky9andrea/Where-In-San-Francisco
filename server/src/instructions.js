@@ -16,7 +16,7 @@ const stem = (w) => w.toLowerCase().replace(/(ations?|ings?|ies|es|s|ed)$/i, '')
 
 // "Ignore 471 29th Street, that is not a match" → "471 29th Street": an aside after a comma
 // ("that is…", "it's…", "which…") or a "because…" explains the instruction; it isn't part of it.
-const trimAside = (p) => p.replace(/,\s*(that|it|it's|which|this|they|as|because|since|he|she|we|i)\b.*$/i, '').replace(/\s+(because|since)\b.*$/i, '').trim();
+const trimAside = (p) => p.replace(/,?\s*\b(only|but|instead|include|keep|just)\b.*$/i, '').replace(/,\s*(that|it|it's|which|this|they|as|because|since|he|she|we|i)\b.*$/i, '').replace(/\s+(because|since)\b.*$/i, '').trim();
 
 // "471 29th Street", "1615 Clement St.", "3032-3034 Mission" → an address to drop as a whole.
 const ADDRESS_RE = /^(\d+[A-Za-z]?)(?:\s*-\s*\d+[A-Za-z]?)?\s+(?:([A-Za-z]|1\/2)\s+)?((?:\d+(?:st|nd|rd|th)|[A-Za-z][\w'.-]*)(?:\s+[A-Za-z][\w'.-]*)?)/i;
@@ -27,6 +27,18 @@ export const addressTerm = (num, street) => `${ADDRESS_TERM}${num.toLowerCase()}
 export function ignoreSpans(context = '') {
   return [...String(context).matchAll(IGNORE_RE)].map((m) => [m.index, m.index + m[0].length]);
 }
+
+// "Exclude any businesses, only include residences": a filter on the building lists, not words to ignore.
+const HOMES_ONLY_RE = /\b(?:exclude|excluding|no|not|skip|ignore|without|leave out|don'?t (?:include|want))\s+(?:any\s+|all\s+|the\s+)?(?:businesses|business|stores|shops|storefronts|commercial(?: buildings)?)\b|\bonly\s+(?:include\s+|look at\s+|search\s+)?(?:residences|residential|homes|houses|dwellings)\b|\b(?:residences|residential|homes|houses)\s+only\b/i;
+// "house number ends with the number 1" → "1".
+export function numberEndsIn(context = '') {
+  const m = /\bnumbers?\s+(?:that\s+|which\s+)?(?:ends?|ending)\s+(?:with|in)\s+(?:a\s+|the\s+)?(?:number\s+|digits?\s+)?(\d{1,3})\b/i.exec(String(context));
+  return m ? m[1] : null;
+}
+export function homesOnly(context = '') {
+  return HOMES_ONLY_RE.test(String(context));
+}
+const BUSINESS_WORDS = new Set(['business', 'businesse', 'businesses', 'store', 'stores', 'shop', 'shops', 'storefront', 'storefronts', 'commercial', 'residence', 'residences', 'residential', 'home', 'homes', 'house', 'houses']);
 
 export function ignoreList(context = '') {
   const phrases = [];
@@ -53,7 +65,9 @@ export function ignoreList(context = '') {
       for (const w of part.split(/[^A-Za-z0-9'-]+/)) if (w.length >= 3 && !STOP.has(w.toLowerCase())) terms.add(stem(w));
     }
   }
-  return { phrases, terms: [...terms].filter((t) => t.length >= 3) };
+  // Handled as a homes-only filter (homesOnly) rather than as words the agent may not use.
+  const filtered = homesOnly(context) ? [...terms].filter((t) => !BUSINESS_WORDS.has(t.toLowerCase())) : [...terms];
+  return { phrases, terms: filtered.filter((t) => t.length >= 3) };
 }
 
 // Which ignored terms a piece of text uses.
@@ -106,6 +120,11 @@ const STREET_TYPES = {
 };
 const LEAD_WORDS = new Set(['on', 'along', 'at', 'near', 'off', 'the', 'this', 'find', 'it', 'in', 'of', 'by', 'around', 'up', 'down', 'is', 'its', "it's", 'somewhere', 'from', 'to', 'and', 'or', 'a', 'same', 'that', 'not']);
 
+// Words that make the street word generic when they come right before it.
+const GENERIC_BEFORE = new Set(['the', 'this', 'that', 'a', 'an', 'each', 'every', 'any', 'same', 'whole', 'entire', 'my', 'your', 'our', 'their', 'which', 'what', 'other', 'another', 'next', 'one', 'side', 'main', 'busy', 'quiet', 'residential', 'city', 'his', 'her', 'its']);
+// Instructions, not street names ("Check street trees", "Search street signs").
+const VERB_WORDS = new Set(['check', 'search', 'look', 'find', 'verify', 'use', 'try', 'compare', 'scan', 'walk', 'see', 'query', 'pull', 'get', 'show', 'list', 'confirm', 'also', 'then', 'please', 'only', 'just']);
+
 export function streetsIn(context = '') {
   const out = [];
   const skip = ignoreSpans(context);
@@ -113,7 +132,12 @@ export function streetsIn(context = '') {
   for (const m of String(context).matchAll(re)) {
     if (skip.some(([a, b]) => m.index >= a && m.index < b)) continue; // inside "ignore …": not where it is
     if (/^\s*view\b/i.test(String(context).slice(m.index + m[0].length - (m[0].endsWith('.') ? 1 : 0)))) continue; // "Street View"
-    let words = m[1].split(/\s+/).filter((w) => !LEAD_WORDS.has(w.toLowerCase()));
+    // "Check the street tree database", "look along this street": a street, not a street's name.
+    const rawWords = m[1].split(/\s+/);
+    if (GENERIC_BEFORE.has(rawWords[rawWords.length - 1].toLowerCase())) continue;
+    let words = rawWords.filter((w) => !LEAD_WORDS.has(w.toLowerCase()));
+    if (words.every((w) => VERB_WORDS.has(w.toLowerCase()))) continue; // "Check street trees", "search street"
+    while (words.length > 1 && VERB_WORDS.has(words[0].toLowerCase())) words = words.slice(1); // "Check Clement St" → Clement St
     if (words.length > 1 && /^\d+[a-z]?$/i.test(words[0])) words = words.slice(1); // "471 29th Street" → 29th St
     if (!words.length) continue;
     // "not on Market St" is not where it is.

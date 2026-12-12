@@ -4,6 +4,7 @@ import { safeFetch } from './net.js';
 // the post's text. Handles:
 //   i.redd.it/<file>                        direct image
 //   preview.redd.it/<file>?width=..&s=..    preview image (query string kept)
+//   preview.redd.it/<slug>-v0-<id>.png      unsigned preview: fetched from i.redd.it/<id>
 //   reddit.com/r/<sub>/comments/<id>/...    post (single image, gallery, crosspost)
 //   reddit.com/r/<sub>/s/<code>             share link (followed to the post)
 //   redd.it/<id>, reddit.com/gallery/<id>   short links
@@ -59,6 +60,28 @@ export async function resolveReddit(input, { includeComments = false } = {}) {
     u = new URL(input.trim());
   } catch {
     throw new Error('That doesn\'t look like a URL. Paste a Reddit post link or an i.redd.it image link.');
+  }
+
+  // preview.redd.it/<title-slug>-v0-<id>.png without its signed ?s=… query is refused by
+  // Reddit; the same picture is at i.redd.it/<id>.<ext>. The slug is the post title.
+  if (u.hostname === 'preview.redd.it') {
+    const file = u.pathname.slice(1);
+    const m = /^(?:(.+)-v0-)?([a-z0-9]+)\.(jpe?g|png|webp|gif)$/i.exec(file);
+    const slugTitle = m?.[1] ? m[1].replace(/-/g, ' ') : null;
+    const tries = [];
+    if (u.searchParams.get('s')) tries.push(u.toString());
+    if (m) {
+      const exts = [...new Set([m[3].toLowerCase(), 'jpeg', 'png', 'jpg', 'webp', 'gif'])];
+      for (const ext of exts) tries.push(`https://i.redd.it/${m[2]}.${ext}`);
+    }
+    if (!tries.includes(u.toString())) tries.push(u.toString());
+    for (const t of tries) {
+      const res = await safeFetch(t, { headers: { Accept: 'image/*' } }).catch(() => null);
+      const ok = res?.ok && /^image\//i.test(res.headers.get('content-type') || '');
+      res?.body?.cancel?.().catch(() => {});
+      if (ok) return { imageUrl: t, images: [t], postUrl: null, slugTitle };
+    }
+    throw new Error('Reddit wouldn\'t share that preview image. Paste the post link instead, or open the image, save it and upload it.');
   }
 
   if (looksLikeDirectImage(u)) {

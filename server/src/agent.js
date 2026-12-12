@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { config, costUsd } from './config.js';
 import { systemPrompt } from './prompt.js';
-import { ignoreList, ignoredIn, leaningOn, streetsIn, mentionsStreet, aboutAPerson, searchKey } from './instructions.js';
+import { ignoreList, ignoredIn, leaningOn, streetsIn, mentionsStreet, aboutAPerson, searchKey, homesOnly } from './instructions.js';
 import { toolDefsFor, makeHandlers, metresBetween } from './tools.js';
 import { emit, requestStop } from './jobs.js';
 
@@ -141,7 +141,7 @@ function ignoreLeaks(f = {}, terms = []) {
 
 export async function runAgent(job, { firstMessage, image, seen, options = {}, context = '', leads = [] }) {
   const client = new Anthropic({ apiKey: config.anthropicKey });
-  const handlers = makeHandlers({ image, jobId: job.id });
+  const handlers = makeHandlers({ image, jobId: job.id, homesOnly: homesOnly(context) });
   const messages = [{ role: 'user', content: firstMessage }];
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, searches: 0, fetches: 0, turns: 0, usd: 0 };
   const fetchHosts = new Map(); // web_fetch tool_use id → host, for readable errors
@@ -529,7 +529,7 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
           const out = await handler(tu.input || {});
           emit(job, 'tool', { tool: tu.name, summary: out.summary, ui: out.ui });
           noteLooked(out.ui, looked);
-          if (out.ui?.kind === 'addresses') for (const a of out.ui.addresses || []) if (!registry.has(a.address)) registry.set(a.address, a);
+          if (out.ui?.kind === 'addresses') for (const a of out.ui.addresses || []) if (!registry.has(a.address) || (a.source === 'both' && registry.get(a.address).source !== 'both')) registry.set(a.address, a);
           if (out.ui?.kind === 'addresses' && ['buildings', 'trees', 'scan'].includes(out.ui.source)) {
             const pts = (out.ui.addresses || []).filter((a) => Number.isFinite(a.lat) && Number.isFinite(a.lng));
             // Only lists that follow the user's own clue (a street or area they named) are walked in

@@ -60,7 +60,8 @@ async function rollYear() {
 
 const STREET_SUFFIX = /\s+(STREET|ST|AVENUE|AVE|AV|BOULEVARD|BLVD|DRIVE|DR|WAY|WY|TERRACE|TER|PLACE|PL|COURT|CT|LANE|LN|ROAD|RD)\.?$/;
 
-export async function findBuildings({ street, kinds = [], stories_min, stories_max, units_min, units_max, built_from, built_to, block, number_from, number_to, nhood, near, metresBetween }) {
+export async function findBuildings({ street, kinds = [], stories_min, stories_max, units_min, units_max, built_from, built_to, block, number_from, number_to, number_ends, homes_only, nhood, near, metresBetween }) {
+  const ends = String(number_ends ?? '').replace(/\D/g, '');
   const c = { cls: 'property_class_code_definition', use: 'use_definition' };
   const year = await rollYear();
   const clauses = [];
@@ -71,6 +72,8 @@ export async function findBuildings({ street, kinds = [], stories_min, stories_m
   if (!frag && !nhood && !near) throw new Error('Give a street, a neighborhood or a point to look in.');
   const want = (kinds || []).map((k) => String(k).toLowerCase().replace(/[\s-]+/g, '_')).filter((k) => BUILDING_KINDS[k]);
   if (want.length) clauses.push(`(${want.map((k) => BUILDING_KINDS[k].where(c)).join(' OR ')})`);
+  // Homes only: no shops, offices or hotels, including a shop with flats above.
+  if (homes_only) clauses.push(`(${c.use} is null OR ${c.use} not like 'Commercial%') AND (${c.cls} is null OR (${c.cls} not like '%Store%' AND ${c.cls} not like '%Office%' AND ${c.cls} not like '%Hotel%' AND ${c.cls} not like '%Commercial%'))`);
   if (built_from) clauses.push(`year_property_built >= '${Number(built_from)}'`);
   if (built_to) clauses.push(`year_property_built <= '${Number(built_to)}'`);
 
@@ -100,12 +103,20 @@ export async function findBuildings({ street, kinds = [], stories_min, stories_m
     if (!p) continue;
     if (frag && !p.street.toUpperCase().startsWith(`${frag} `) && p.street.toUpperCase() !== frag) continue; // Clement, not Clementina
     if (lo != null && (p.from < lo || p.from > hi)) continue;
-    const key = `${p.from}|${p.street}`;
+    // "Ends in 1": the lot's own numbers (the two ends of its range are real door numbers; the ones
+    // in between may not exist), and the building is listed under the number that matches.
+    let shownNum = p.from;
+    if (ends) {
+      if (String(p.from).endsWith(ends)) shownNum = p.from;
+      else if (p.to && String(p.to).endsWith(ends)) shownNum = p.to;
+      else continue;
+    }
+    const key = `${shownNum}|${p.street}`;
     const pt = r.the_geom?.coordinates ? { lat: Number(r.the_geom.coordinates[1]), lng: Number(r.the_geom.coordinates[0]) } : null;
     const cur = byKey.get(key) || {
-      address: `${p.from} ${p.street}`,
+      address: `${shownNum} ${p.street}`,
       range: p.to ? `${p.from}–${p.to}` : null,
-      num: p.from,
+      num: shownNum,
       classes: new Set(),
       stories: 0,
       units: 0,
@@ -140,6 +151,7 @@ export async function findBuildings({ street, kinds = [], stories_min, stories_m
       lng: b.lng,
     };
   });
+  if (homes_only) list = list.filter((b) => !/store|office|hotel|commercial|retail|bank|garage/i.test(b.kind || ''));
   // Stories and units are filtered per building: condo rows carry each unit's own floor count.
   if (stories_min != null) list = list.filter((b) => b.stories != null && b.stories >= Number(stories_min));
   if (stories_max != null) list = list.filter((b) => b.stories != null && b.stories <= Number(stories_max));

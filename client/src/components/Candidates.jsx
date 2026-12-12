@@ -164,7 +164,7 @@ function LongList({ rows, prefix }) {
 
 // The complete list, at the bottom of the case: every place the assistant
 // considered, the candidates first and the less likely ones below.
-export function AllLocations({ candidates: all, best }) {
+export function AllLocations({ candidates: all, best, crossChecked = false }) {
   const list = all || [];
   if (!list.length) return null;
   const unranked = list.filter((c) => c.status === 'listed');
@@ -173,7 +173,9 @@ export function AllLocations({ candidates: all, best }) {
   const perBlock = unranked.filter((c) => c.source === 'street');
   const typed = unranked.filter((c) => c.source === 'buildings');
   const scanned = unranked.filter((c) => c.source === 'scan');
-  const numbered = unranked.filter((c) => !['business', 'trees', 'street', 'buildings', 'scan'].includes(c.source));
+  const both = unranked.filter((c) => c.source === 'both');
+  const nearby = unranked.filter((c) => c.source === 'nearby');
+  const numbered = unranked.filter((c) => !['business', 'trees', 'street', 'buildings', 'scan', 'both', 'nearby'].includes(c.source));
   const less = list.filter((c) => c.status === 'ruled_out' || c.status === 'viewed');
   const open = list.filter((c) => !less.includes(c) && !unranked.includes(c));
   return (
@@ -188,6 +190,13 @@ export function AllLocations({ candidates: all, best }) {
           <ol className="loc-rows">
             {open.map((c, i) => <Row key={`o-${c.address}-${i}`} c={c} best={isBest(c, best)} rank={i + 1} />)}
           </ol>
+        </>
+      )}
+      {both.length > 0 && (
+        <>
+          <h3 className="all-locs__h">Homes that match both the street trees and the building description ({both.length})</h3>
+          <p className="muted all-locs__note">On the city's street tree list with the right kind of tree in front, and in the Assessor's records with the right building type and era. Not checked in Street View unless listed as a candidate above.</p>
+          <LongList rows={both} prefix="x" />
         </>
       )}
       {numbered.length > 0 && (
@@ -207,6 +216,13 @@ export function AllLocations({ candidates: all, best }) {
       {typed.length > 0 && (
         <>
           <h3 className="all-locs__h">Buildings that fit the description ({typed.length})</h3>
+          {crossChecked && (
+            <p className="all-locs__xref">
+              {both.length > 0
+                ? `Cross-referenced with the street tree list: ${both.length} ${both.length === 1 ? 'home is' : 'homes are'} on both lists (shown above under "Homes that match both"). The ${typed.length} below are on the building list only.`
+                : `Cross-referenced with the street tree list: no overlap (${treeHits.length} tree address${treeHits.length === 1 ? '' : 'es'}, ${typed.length} building${typed.length === 1 ? '' : 's'}). These match the building type and era only.`}
+            </p>
+          )}
           <p className="muted all-locs__note">From the Assessor's property records: building type, stories, units and year built. Not ranked or checked by the assistant. The records have no paint colour.</p>
           <LongList rows={typed} prefix="g" />
         </>
@@ -216,6 +232,13 @@ export function AllLocations({ candidates: all, best }) {
           <h3 className="all-locs__h">One address per block along the street ({perBlock.length})</h3>
           <p className="muted all-locs__note">From the city's address registry: a mid-block address on every block, so each Street View link shows most of that block. Not ranked or checked by the assistant.</p>
           <LongList rows={perBlock} prefix="s" />
+        </>
+      )}
+      {nearby.length > 0 && (
+        <>
+          <h3 className="all-locs__h">Neighbors of a lead ({nearby.length})</h3>
+          <p className="muted all-locs__note">The block or nearby addresses the assistant pulled while checking one lead. Not matched on your clues (trees, era, color), just next door to that lead.</p>
+          <LongList rows={nearby} prefix="n" />
         </>
       )}
       {treeHits.length > 0 && (

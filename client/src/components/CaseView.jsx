@@ -6,6 +6,7 @@ import { Progress } from './Progress.jsx';
 import { Candidates, AllLocations } from './Candidates.jsx';
 import { Gallery } from './Gallery.jsx';
 import { PlaceMatches } from './PlaceMatches.jsx';
+import { CasePrompt } from './CasePrompt.jsx';
 import { RunningBanner } from './StopControl.jsx';
 import { LensWidget, VisionWidget, StreetViewWidget, EvidenceGroups, SourcesChecked, NextSteps } from './Widgets.jsx';
 
@@ -22,6 +23,7 @@ const initial = {
   crops: [],
   gallery: [],
   placeMatches: [],
+  crossChecked: false,
   result: null,
   usage: null,
   error: null,
@@ -39,7 +41,7 @@ function reducer(state, evt) {
       return { ...state, stepOrder, steps: { ...state.steps, [evt.id]: evt } };
     }
     case 'case':
-      return { ...state, startedAt: evt.startedAt, timeoutMinutes: evt.timeoutMinutes, options: evt.options || null, instructions: evt.instructions || null };
+      return { ...state, startedAt: evt.startedAt, timeoutMinutes: evt.timeoutMinutes, options: evt.options || null, instructions: evt.instructions || null, input: evt.input || null };
     case 'stopping':
       return { ...state, stopping: evt.reason };
     case 'cost':
@@ -60,6 +62,8 @@ function reducer(state, evt) {
       if (evt.ui?.kind === 'street_view') next.streetViews = [...state.streetViews, evt.ui];
       if (evt.ui?.kind === 'street_view_walk') next.streetViews = [...state.streetViews, ...(evt.ui.frames || [])];
       if (evt.ui?.kind === 'crop') next.crops = [...state.crops, evt.ui];
+      // The street-tree × building cross-reference ran (ui.both is its overlap count, 0 included).
+      if (evt.ui?.kind === 'addresses' && evt.ui.both != null) next.crossChecked = true;
       if (evt.ui?.kind === 'place_match' && evt.ui.match) next.placeMatches = [...state.placeMatches.filter((m) => m.id !== evt.ui.match.id), evt.ui.match];
       // Matching Google Maps photos sit in the best-answer card, not the gallery further down.
       const pics = evt.ui?.kind === 'gallery' ? evt.ui : evt.ui?.kind === 'place_match' ? null : evt.ui?.gallery;
@@ -211,7 +215,7 @@ export default function CaseView({ id, capabilities }) {
       {r && <EvidenceGroups evidence={r.evidence} />}
       {r && <SourcesChecked items={r.sources_checked} />}
       {r && <NextSteps result={r} />}
-      {r && <AllLocations candidates={r.candidates} best={r.location} />}
+      {r && <AllLocations candidates={r.candidates} best={r.location} crossChecked={state.crossChecked} />}
 
       {state.usage && (
         <p className="usage">
@@ -221,6 +225,7 @@ export default function CaseView({ id, capabilities }) {
           {Math.round((state.usage.cacheRead || 0) / 1000)}k from cache), {Math.round(state.usage.output / 1000)}k written.
         </p>
       )}
+      <CasePrompt input={state.input} options={state.options} instructions={state.instructions} />
     </main>
   );
 }

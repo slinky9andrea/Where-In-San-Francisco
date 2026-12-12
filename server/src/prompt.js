@@ -1,7 +1,7 @@
 import { config } from './config.js';
 import { sourcesForPrompt } from './sources.js';
 import { optionLabels } from './options.js';
-import { ignoreList, streetsIn } from './instructions.js';
+import { ignoreList, streetsIn, homesOnly } from './instructions.js';
 
 // The system prompt is assembled from the searches the user switched on for
 // this case, so the assistant never plans around a search it can't run.
@@ -21,7 +21,7 @@ export function systemPrompt(options = {}, context = '') {
   }
 
   if (on('trees')) {
-    steps.push('Street trees: when the photo or the user mentions distinctive trees in front of the building (palms, a large cypress or pine, tree ferns, a ginkgo), call street_trees with that kind plus any house number, street or area you have, and min_count when the number of trees is clear (e.g. two palms → min_count 2). It lists addresses that have such trees on the sidewalk in front, which can cut hundreds of addresses to a few: rank those first and check them in Street View. The inventory covers street trees only; front-yard trees are often missing, so a miss rules nothing out.');
+    steps.push('Street trees: when the photo or the user mentions distinctive trees in front of the building (palms, a large cypress or pine, tree ferns, a ginkgo), call street_trees with that kind plus any house number, street or area you have, and min_count when the number of trees is clear (e.g. two palms → min_count 2). It lists addresses that have such trees on the sidewalk in front, which can cut hundreds of addresses to a few: rank those first and check them in Street View. The inventory covers street trees only; front-yard trees are often missing, so a miss rules nothing out. Addresses with rows of 8+ trees (boulevard medians, parks) are left out unless you pass include_rows. When the user asks to cross-reference trees with homes of an era or type, call both street_trees and find_buildings over the same area: the app intersects them for you and returns the addresses on both lists; check those first. If the two lists don\'t overlap, fall back to the building list rather than to the neighbours of a weak lead.');
   }
   if (on('sweeping')) {
     steps.push('Parking permit areas: San Francisco street-cleaning signs have no zone letter. A letter on a parking sign ("EXCEPT AREA O PERMITS"), or a "zone" letter the user mentions for a sweeping or parking sign, is a Residential Permit Parking area: call parking_area with the letter(s) to get where that area is (extent, streets, sample points), then search for addresses there.');
@@ -38,6 +38,9 @@ export function systemPrompt(options = {}, context = '') {
     if (on('streetview')) how.push(`pass the 6–8 nearest addresses (their lat,lng, both sides of the street) to street_view_walk and compare every frame with the photo: paint colour, siding, window and bay shapes, cornice, brackets, stairs`);
     if (on('streetview')) how.push('confirm the best frame with street_view on that building\'s lat,lng plus its address (it stands in front of that number and zooms on the upper facade)');
     how.push('if nothing fits, widen to the next addresses out or the other side of the street before giving up');
+    if (homesOnly(context)) steps.push('Homes only: the user asked to leave out businesses. find_addresses and find_buildings already drop shops, offices, hotels and shops with flats above; don\'t put a storefront or commercial building among your candidates, and rule out any whose Street View shows a business.');
+    steps.push('House numbers ending in a digit: when the user says the number ends in 1 (or 21, …), pass number_ends to find_addresses and find_buildings (with the street or neighbourhood) instead of searching for that number alone; 1 is not the only number ending in 1. Every candidate you list must have a number ending in those digits: a building listed as a range (1446–1452) doesn\'t count unless one of its own numbers does.');
+    steps.push('Neighbours of a lead: when you pull the block or nearby addresses around one lead (find_addresses with a number range or near), pass around with that lead\'s address so the user sees them labelled as its neighbours, and only do it when the lead itself fits the user\'s clues (their street, area, era, trees).');
     steps.push(`From a block to a building. When a source names a block, a cross street or a point but not the house: ${how.join('; then ')}. Archive points are approximate but usually within a few houses, so the nearest addresses come first. Never pick a few addresses from a long list at random, and never stop at "the 800 block" while addresses on it are still unchecked: an answer of "likely: <address>" with the reasons beats "unsolved".`);
     if (on('streetview')) {
       steps.push('Scanning a street: when the user names a street (or the evidence points to one) and describes something you could see from the sidewalk, such as a colour ("green houses and storefronts"), an awning, a mural or a turret, call street_scan on that street with look_for before choosing addresses. It shows you the whole street as labelled contact sheets, a few at a time; flag the tiles that match in hits as you go, finish, then check the flagged addresses up close. For a long street (Geary, Mission), scan the stretch that fits with number_from/number_to.');

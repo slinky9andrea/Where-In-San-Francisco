@@ -7,7 +7,7 @@ import { downloadImage, prepareImage } from './image.js';
 import { runLens, lensForModel, placeLeads, namedPlaces } from './lens.js';
 import { runVision, visionForModel } from './vision.js';
 import { runAgent, harvestUrls } from './agent.js';
-import { ignoreList, ignoredIn } from './instructions.js';
+import { ignoreList, ignoredIn, numberEndsIn } from './instructions.js';
 import { mapsLinks, geocode } from './tools.js';
 import { frontView, houseNumber } from './frontage.js';
 
@@ -81,9 +81,9 @@ export async function runCase(job, { upload, redditUrl, context, includeComments
 
     // A direct i.redd.it link has no post title, but Reddit's preview copies
     // found by Lens/Vision are named after the post: preview.redd.it/<title-slug>-v0-<id>.jpeg
-    let titleHint = null;
+    let titleHint = reddit?.slugTitle || null;
     const imgId = reddit && !reddit.title ? (reddit.imageUrl || '').match(/i\.redd\.it\/([a-z0-9]+)\./i)?.[1] : null;
-    if (imgId) {
+    if (imgId && !titleHint) {
       const blob = JSON.stringify([lens, vision]);
       const m = blob.match(new RegExp(`preview\\.redd\\.it/([a-z0-9-]+)-v0-${imgId}`, 'i'));
       if (m) titleHint = m[1].replace(/-/g, ' ');
@@ -164,7 +164,7 @@ export async function runCase(job, { upload, redditUrl, context, includeComments
     }
     const registry = [];
     for (const e of job.events) if (e.type === 'tool' && e.ui?.kind === 'addresses') for (const a of e.ui.addresses || []) registry.push(a);
-    job.result = await postProcess(normalized, seen, spots, options, registry);
+    job.result = await postProcess(normalized, seen, spots, options, registry, context);
     if (job.wrapReason) job.result.stopped = job.wrapReason;
     job.usage = usage;
     emit(job, 'result', { result: job.result, usage });
@@ -301,7 +301,7 @@ export function addRegistryRest(candidates, registry = []) {
       lng: a.lng ?? undefined,
       neighborhood: a.nhood || undefined,
       status: 'listed',
-      source: ['business', 'trees', 'street', 'buildings', 'scan'].includes(a.source) ? a.source : 'addresses',
+      source: ['business', 'trees', 'street', 'buildings', 'scan', 'both', 'nearby'].includes(a.source) ? a.source : 'addresses',
     });
   }
   return out;
@@ -421,8 +421,36 @@ async function withCandidateLinks(candidates = [], options = {}) {
   return out.sort((a, b) => (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9));
 }
 
-async function postProcess(f, seen, spots = [], options = {}, registry = []) {
+// A candidate the assistant itself says doesn't fit the request ("not a school", "doesn't fit")
+// is ruled out, not left among the open candidates.
+const MISFIT_RE = /\b(?:not an? (?:school|match|home|house|residence|residential building)|is(?:n'?t| not) an? (?:school|match|home|house|residence)|does(?:n'?t| not) (?:fit|match)|no match\b(?! was reported)|not a fit|wrong (?:house )?number|name is not\b|ruled out)/i;
+export function ruleOutMisfits(candidates = []) {
+  let changed = 0;
+  const out = candidates.map((c) => {
+    if (!c || !['unchecked', 'possible'].includes(c.status)) return c;
+    const text = [c.fits, c.street_view_note].filter(Boolean).join(' ');
+    if (!MISFIT_RE.test(text)) return c;
+    changed++;
+    return { ...c, status: 'ruled_out' };
+  });
+  return { candidates: out, changed };
+}
+
+async function postProcess(f, seen, spots = [], options = {}, registry = [], context = '') {
   const out = { ...f };
+  if (Array.isArray(f.candidates)) f = { ...f, candidates: ruleOutMisfits(f.candidates).candidates };
+  // "House number ends in 1": an unchecked candidate with another number can't be it.
+  const ends = numberEndsIn(context);
+  if (ends && Array.isArray(f.candidates)) {
+    f = {
+      ...f,
+      candidates: f.candidates.map((c) => {
+        const n = /^\s*(\d+)/.exec(String(c?.address || ''))?.[1];
+        if (!n || n.endsWith(ends) || !['unchecked', 'possible'].includes(c.status)) return c;
+        return { ...c, status: 'ruled_out', fits: `House number doesn't end in ${ends}. ${c.fits || ''}`.trim() };
+      }),
+    };
+  }
   out.candidates = await withCandidateLinks(addRegistryRest(addViewedSpots(f.candidates || [], spots), registry), options);
   // If the answer has no coordinates but a confirmed/likely candidate does, borrow them.
   let loc = f.location || {};
@@ -476,8 +504,8 @@ export async function relinkCase(c) {
     delete y.links;
     return y;
   });
-  // withCandidateLinks sorts by status; the saved list is already in that order.
-  r.candidates = await withCandidateLinks(prepped, options);
+  // withCandidateLinks sorts by status, so misfits move down to the ruled-out ones.
+  r.candidates = await withCandidateLinks(ruleOutMisfits(prepped).candidates, options);
   const loc = r.location;
   if (loc) {
     const named = placeSearchUrl(loc);
