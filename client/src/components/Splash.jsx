@@ -111,7 +111,7 @@ function RecentCases() {
   if (!cases.length) return null;
   return (
     <section className="recent" aria-labelledby="recent-h">
-      <h2 id="recent-h">Recent cases</h2>
+      <h2 id="recent-h">Recent cases <a className="recent__solved" href="#/solved">Solved cases</a></h2>
       <ul>
         {cases.map((c) => (
           <li key={c.id}>

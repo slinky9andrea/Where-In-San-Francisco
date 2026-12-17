@@ -12,6 +12,8 @@ import { findBusinesses } from './businesses.js';
 import { findTrees } from './trees.js';
 import { findBuildings, describeBuilding, BUILDING_KINDS } from './buildings.js';
 import { loadHearts } from './hearts.js';
+import { listSolved, caseImagePath } from './solved.js';
+import { masaCityPage, masaArtist, sacArtist, sacRecent } from './muralarchives.js';
 import { BOX_DECKS, deckFor, openDeck, renderPage, contactSheet } from './boxdesigns.js';
 
 // Custom tools the agent can call. Each handler returns
@@ -25,6 +27,55 @@ const SOURCE_KINDS = [
 ];
 
 export const TOOL_DEFS = [
+  {
+    name: 'mural_archives',
+    description:
+      "Look up San Francisco murals in two community archives that give each mural's address, map point and photo: FindMASA (findmasa.com, ~900 SF murals) and Street Art Cities (streetartcities.com). With an artist (a name or handle read from a signature, e.g. \"Camer1\"), you get that artist's SF murals from both; without one, you get a page of FindMASA's SF list (100 per page, newest first) or Street Art Cities' recent additions. The photos come as labelled contact sheets (M1, M2, …) to compare with the user's photo; mark a match with place_photo_match, then confirm the address in Street View.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        artist: { type: 'string', description: 'Artist name or handle, e.g. "Camer1" or "Cameron Moberg". Leave out to browse the city list.' },
+        site: { type: 'string', enum: ['both', 'findmasa', 'streetartcities'], description: 'Which archive (default both).' },
+        page: { type: 'number', description: 'Without an artist: which page of FindMASA\'s SF list (1 = newest). With an artist: which page of photos (24 per page).' },
+        near: {
+          type: 'object',
+          properties: { lat: { type: 'number' }, lng: { type: 'number' }, radius_m: { type: 'number' } },
+          description: 'Only murals within radius_m metres (default 1000) of this point.',
+        },
+      },
+    },
+  },
+  {
+    name: 'page_photos',
+    description:
+      "Collect the photos on one web page (an artist's website or portfolio, a news article about a mural, a mural archive or gallery page) and show them to you as labelled contact sheets (W1, W2, …) with each photo's caption and link, so you can compare them with the user's photo. Use it once you know the artist or a page likely to show this piece: a match tells you which work it is, and the page's caption or text usually says where it is. Mark matches with place_photo_match. Instagram and Facebook need a login and can't be read.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'The page, e.g. the artist\'s portfolio or an article URL from a search result.' },
+        page: { type: 'number', description: 'Which page of photos (24 per page), 1 first.' },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'solved_cases',
+    description:
+      "Search the places the user already solved in earlier cases (they marked the app's answer correct, or entered the real address): each with its address, coordinates, what it was, and its photo. Call it early, with a few words for what this photo shows (e.g. [\"mural\", \"skatepark\"] or [\"blue\", \"stucco\", \"topiary\"]), or with no words to list them all; pass show_photos to compare their photos with this one. A match means the place was solved before: confirm it in Street View and cite the case.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        words: { type: 'array', items: { type: 'string' }, description: 'Words to look for in what each solved place was, its address and the user\'s notes. Leave out to list all.' },
+        near: {
+          type: 'object',
+          properties: { lat: { type: 'number' }, lng: { type: 'number' }, radius_m: { type: 'number' } },
+          description: 'Only places within radius_m metres (default 1500) of this point.',
+        },
+        show_photos: { type: 'boolean', description: 'Also show their photos as labelled contact sheets (24 per page).' },
+        page: { type: 'number', description: 'Which page of photos, 1 first.' },
+      },
+    },
+  },
   {
     name: 'box_designs',
     description:
@@ -110,11 +161,11 @@ export const TOOL_DEFS = [
   {
     name: 'place_photo_match',
     description:
-      "Mark one Google Maps photo from place_photos (P1, P2, …) as a possible or likely match for the user's photo. Call it once for each photo that shows the same thing (same mural, wall, graffiti, structure), right after place_photos and before submit_findings. Only marked photos are shown to the user, full size with the photographer's name and a link, so don't skip this when a photo matches. Don't mark photos that merely show the same kind of place.",
+      "Mark one photo from place_photos (P1, P2, …) or page_photos (W1, W2, …) as a possible or likely match for the user's photo. Call it once for each photo that shows the same thing (same mural, wall, graffiti, structure), before submit_findings. Only marked photos are shown to the user, full size with their source and a link, so don't skip this when a photo matches. Don't mark photos that merely show the same kind of place or the same artist's style.",
     input_schema: {
       type: 'object',
       properties: {
-        photo: { type: 'string', description: 'The photo label from place_photos, e.g. "P3".' },
+        photo: { type: 'string', description: 'The photo label from place_photos or page_photos, e.g. "P3" or "W12".' },
         verdict: { type: 'string', enum: ['likely', 'possible'], description: 'likely: clearly the same thing; possible: could be, not certain.' },
         why: { type: 'string', description: 'One short sentence: what matches (e.g. "same Frisko lettering on the bowl wall, top right").' },
       },
@@ -218,7 +269,7 @@ export const TOOL_DEFS = [
     input_schema: {
       type: 'object',
       properties: {
-        words: { type: 'array', items: { type: 'string' }, description: 'Words to find in the business name, e.g. ["liquor"] or ["liquor", "wine & spirits"]. "liquor" also matches "Liquors".' },
+        words: { type: 'array', items: { type: 'string' }, description: 'Words to find in the business name, e.g. ["liquor"] or ["liquor", "wine & spirits"]. Whole words only, plurals included ("liquor" matches "Liquors", "church" doesn\'t match "Churchill" or a building named after Church St); pass variants separately, e.g. ["deli", "delicatessen"].' },
         nhood: { type: 'string', description: 'Optional neighborhood fragment, e.g. "Mission". Leave out to get the whole city.' },
         street: { type: 'string', description: 'Optional street fragment, e.g. "Mission St".' },
         near: {
@@ -787,13 +838,17 @@ async function sfOpenData({ action, q, dataset_id, where, select, limit = 15 }) 
     rows = await fetchJson(`https://${domain}/resource/${dataset_id}.json?${params}`, { headers });
   } catch (err) {
     // A guessed column name: hand back the real ones so the next query works, instead of failing.
+    // A query DataSF refuses (a guessed column, a SoQL function it doesn't take, HTTP 428 and the
+    // like): hand back the real column names and what was refused, so the next query works.
+    const status = Number(/^HTTP (\d{3})/.exec(String(err.message))?.[1]);
+    if (!(status >= 400 && status < 500)) throw err;
     const bad = /no-such-column; No such column: ([\w:@-]+)/.exec(String(err.message));
-    if (!bad) throw err;
     const view = await fetchJson(`https://${domain}/api/views/${dataset_id}.json`, { headers }).catch(() => null);
     const cols = (view?.columns || []).map((c) => c.fieldName).filter((c) => c && !c.startsWith(':'));
+    const tree = dataset_id === 'tkzw-k3nq' ? ' For street trees, use the street_trees tool instead: it already knows this dataset, including trees filed under the cross street at a corner.' : '';
     return {
-      content: [txt(`Dataset ${dataset_id} has no column "${bad[1]}". Its columns are: ${cols.join(', ') || '(unknown; use action "search" to see them)'}. Fix the query and try again.`)],
-      summary: `DataSF ${dataset_id}: no column "${bad[1]}", gave the agent the real column names`,
+      content: [txt(`DataSF refused this query (HTTP ${status}${bad ? `: no column "${bad[1]}"` : String(err.message).replace(/^HTTP \d{3}:?\s*/, '') ? `: ${String(err.message).replace(/^HTTP \d{3}:?\s*/, '').slice(0, 200)}` : ''}). Query sent: ${[q && `$q=${q}`, where && `$where=${where}`, select && `$select=${select}`].filter(Boolean).join(' ; ') || '(none)'}. Dataset ${dataset_id} columns: ${cols.join(', ') || '(unknown; use action "search" to see them)'}. Use only those columns and plain SoQL (upper(col) like '%X%', =, AND/OR); fix the query and try again.${tree}`)],
+      summary: bad ? `DataSF ${dataset_id}: no column "${bad[1]}", gave the agent the real column names` : `DataSF ${dataset_id}: query refused (HTTP ${status}), gave the agent the columns to retry`,
     };
   }
   const json = JSON.stringify(rows, null, 1);
@@ -880,22 +935,252 @@ async function placePhotosTool(input, ctx, state = { next: 1, byId: new Map() })
 }
 
 async function placePhotoMatchTool(input, ctx, state) {
-  const id = String(input.photo || '').trim().toUpperCase().replace(/^(?!P)/, 'P');
+  let id = String(input.photo || '').trim().toUpperCase();
+  if (/^\d+$/.test(id)) id = `P${id}`;
   const t = state.byId.get(id);
-  if (!t) return { content: [txt(`No Google Maps photo "${input.photo}" in this case. Use a label from place_photos (${[...state.byId.keys()].join(', ') || 'none yet'}).`)], summary: `Place photo match: unknown ${input.photo}` };
+  if (!t) return { content: [txt(`No photo "${input.photo}" in this case. Use a label from place_photos or page_photos (${[...state.byId.keys()].join(', ') || 'none yet'}).`)], summary: `Photo match: unknown ${input.photo}` };
   const verdict = input.verdict === 'likely' ? 'likely' : 'possible';
   const why = String(input.why || '').trim().slice(0, 300);
-  const buf = await fetch(`https://places.googleapis.com/v1/${t.photoName}/media?maxWidthPx=1600&key=${encodeURIComponent(config.mapsKey)}`, { signal: AbortSignal.timeout(30000) })
-    .then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => (b ? Buffer.from(b) : null)).catch(() => null);
-  const src = buf ? await saveForPage(ctx.jobId, `placematch-${id}`, buf).catch(() => null) : null;
-  const caption = `${id} by ${t.credit || 'a Google Maps user'}: ${verdict} match${why ? ` (${why})` : ''}`;
+  const fromPage = t.kind === 'page';
+  const buf = fromPage
+    ? (await loadImage(t.url).catch(() => ({}))).buf || null
+    : await fetch(`https://places.googleapis.com/v1/${t.photoName}/media?maxWidthPx=1600&key=${encodeURIComponent(config.mapsKey)}`, { signal: AbortSignal.timeout(30000) })
+      .then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => (b ? Buffer.from(b) : null)).catch(() => null);
+  const src = buf ? await saveForPage(ctx.jobId, `photomatch-${id}`, await normalizeForModel(buf, 1600).catch(() => buf)).catch(() => null) : null;
+  const sourceLabel = fromPage ? t.credit : 'Google Maps';
+  const caption = `${id} ${fromPage ? `from ${t.credit}` : `by ${t.credit || 'a Google Maps user'}`}: ${verdict} match${why ? ` (${why})` : ''}`;
   return {
-    content: [txt(`Marked ${id} (${t.place}) as a ${verdict} match${src ? '; the user will see it full size' : ', but the full-size photo failed to load; the user gets the link'}.`)],
-    summary: `Google Maps photo ${id} of ${t.place}: ${verdict} match`,
+    content: [txt(`Marked ${id} (${t.place}) as a ${verdict} match${src ? '; the user will see it full size' : ', but the full-size photo failed to load; the user gets the link'}.${fromPage ? ' Now find where this work is (its caption, the page text, a search) and confirm it in Street View.' : ''}`)],
+    summary: `${fromPage ? `Photo ${id} from ${t.credit}` : `Google Maps photo ${id} of ${t.place}`}: ${verdict} match`,
     ui: {
       kind: 'place_match',
-      match: { id, verdict, why, credit: t.credit, link: t.link, place: t.place, address: t.address, lat: t.lat, lng: t.lng, mapsUri: t.mapsUri, src },
-      ...(src ? { gallery: { group: `Google Maps photos of ${t.place} that may match`, items: [{ src, caption, link: t.link }] } } : {}),
+      match: { id, verdict, why, credit: fromPage ? (t.caption || null) : t.credit, link: t.link, place: t.place, address: t.address, lat: t.lat, lng: t.lng, mapsUri: t.mapsUri, src, source: fromPage ? 'page' : 'maps', sourceLabel },
+    },
+  };
+}
+
+// ---------- photos on a web page (artist sites, articles, archives) ----------
+
+const SKIP_IMG = /logo|icon|sprite|avatar|badge|emoji|pixel|spinner|placeholder|blank|loader|banner-ad|\/ads?\/|gravatar|facebook\.com\/tr|doubleclick/i;
+function biggestFromSrcset(srcset = '') {
+  let best = null;
+  for (const part of String(srcset).split(',')) {
+    const [u, d] = part.trim().split(/\s+/);
+    const w = parseInt(d, 10) || (d && d.endsWith('x') ? parseFloat(d) * 1000 : 1);
+    if (u && (!best || w > best.w)) best = { u, w };
+  }
+  return best?.u || null;
+}
+function pageImages(html, base) {
+  const $ = cheerio.load(html);
+  const out = [];
+  const seen = new Set();
+  const add = (src, caption) => {
+    if (!src || src.startsWith('data:')) return;
+    let u;
+    try { u = new URL(src, base).toString(); } catch { return; }
+    if (!/^https?:/.test(u) || /\.(svg|gif)(\?|$)/i.test(u) || SKIP_IMG.test(u)) return;
+    const key = u.replace(/[?#].*$/, '').replace(/-\d+x\d+(?=\.\w+$)/, '').replace(/_(?:thumb|small|medium)(?=\.\w+$)/i, '').toLowerCase();
+    const cap = String(caption || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+    if (seen.has(key)) {
+      const prev = out.find((o) => o.key === key);
+      if (prev && !prev.caption && cap) prev.caption = cap; // same photo again, now with its caption
+      return;
+    }
+    seen.add(key);
+    out.push({ url: u, caption: cap, key });
+  };
+  add($('meta[property="og:image"]').attr('content'), $('meta[property="og:title"]').attr('content'));
+  $('a[href]').each((_, a) => {
+    const href = $(a).attr('href') || '';
+    if (/\.(jpe?g|png|webp)(\?|$)/i.test(href)) add(href, $(a).attr('title') || $(a).find('img').attr('alt') || $(a).text());
+  });
+  $('img, source').each((_, el) => {
+    const e = $(el);
+    const w = parseInt(e.attr('width'), 10);
+    if (w && w < 150) return;
+    if (/\.(jpe?g|png|webp)(\?|$)/i.test(e.closest('a').attr('href') || '')) return; // a thumbnail linking to its full photo, added above
+    const src = biggestFromSrcset(e.attr('srcset') || e.attr('data-srcset')) || e.attr('data-src') || e.attr('data-lazy-src') || e.attr('data-original') || e.attr('src');
+    const fig = e.closest('figure').find('figcaption').first().text();
+    add(src, fig || e.attr('alt') || e.attr('title'));
+  });
+  return { images: out, title: $('title').first().text().trim().slice(0, 120) };
+}
+
+async function pagePhotosTool(input, ctx, state) {
+  let url;
+  try { url = new URL(String(input.url || '').trim()).toString(); } catch { throw new Error('Give the page\'s full URL, e.g. https://example.com/murals'); }
+  const host = new URL(url).hostname.replace(/^www\./, '');
+  if (/(^|\.)(instagram\.com|facebook\.com|threads\.net)$/.test(host)) {
+    return {
+      content: [txt(`${host} needs a login, so its photos can't be read here. Look for the same work on the artist's own website, in news articles or mural archives, and call page_photos on those. In next_steps, ask the user to paste links to specific posts or screenshots of the account if they want them checked.`)],
+      summary: `Skipped ${host}: it needs a login`,
+      soft: true,
+    };
+  }
+  state.pages ||= new Map();
+  let entry = state.pages.get(url);
+  if (!entry) {
+    let res = await safeFetch(url, { headers: { Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5' } });
+    if ([401, 403, 429].includes(res.status)) res = await safeFetch(url, { headers: { ...BROWSER_HEADERS, Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5' } });
+    if (!res.ok) {
+      return { content: [txt(`HTTP ${res.status} from ${url}: the page couldn't be opened. Try another page that shows the same work.`)], summary: `Couldn't open ${host} (HTTP ${res.status}), carrying on`, soft: true };
+    }
+    const { images, title } = pageImages(await res.text(), res.finalUrl || url);
+    entry = { images, title: title || host, tags: new Map() };
+    state.pages.set(url, entry);
+  }
+  if (!entry.images.length) return { content: [txt(`No photos found on ${url}. Its pictures may load with JavaScript; try the artist's other pages or an article about the work.`)], summary: `No photos on ${host}` };
+  const per = 24;
+  const pages = Math.ceil(entry.images.length / per);
+  const page = Math.min(pages, Math.max(1, Math.round(Number(input.page) || 1)));
+  const slice = entry.images.slice((page - 1) * per, page * per);
+  const sharp = (await import('sharp')).default;
+  const tiles = [];
+  for (let k = 0; k < slice.length; k += 6) {
+    tiles.push(...(await Promise.all(slice.slice(k, k + 6).map(async (im) => {
+      const r = await loadImage(im.url).catch(() => ({}));
+      if (!r.buf || r.buf.length < 6000) return null;
+      const meta = await sharp(r.buf).metadata().catch(() => null);
+      if (!meta || (meta.width || 0) < 200 || (meta.height || 0) < 150) return null; // icons and thumbnails of thumbnails
+      let tag = entry.tags.get(im.url);
+      if (!tag) {
+        tag = `W${state.nextW || 1}`;
+        state.nextW = (state.nextW || 1) + 1;
+        entry.tags.set(im.url, tag);
+      }
+      state.byId.set(tag, { id: tag, kind: 'page', url: r.url || im.url, pageUrl: url, caption: im.caption, credit: host, place: entry.title, address: '', lat: null, lng: null, mapsUri: null, link: url });
+      return { id: tag, img: r.buf, caption: im.caption, url: im.url };
+    }))));
+  }
+  const shown = tiles.filter(Boolean);
+  const content = [txt(`${entry.title} (${url}): ${entry.images.length} photo${entry.images.length === 1 ? '' : 's'} found; page ${page} of ${pages} shows ${shown.length} (tiny images and icons skipped).\n${shown.map((t) => `${t.id}: ${t.caption || '(no caption)'} — ${t.url}`).join('\n')}`)];
+  for (let k = 0; k < shown.length; k += 12) content.push(img(await garageSheet(shown.slice(k, k + 12))));
+  content.push(txt(`Compare each photo with the user's photo (same wall, same painted shapes and colours, same signature placement; not just the same artist's style). For each match, call place_photo_match with its label, then find where it is from its caption, the page text (fetch_page with find) or a follow-up search, and confirm in Street View.${page < pages ? ` For more photos from this page, call page_photos with page ${page + 1}.` : ''}`));
+  return { content, summary: `Photos on ${host}: compared ${shown.length} of ${entry.images.length}${pages > 1 ? ` (page ${page} of ${pages})` : ''}` };
+}
+
+// ---------- mural archives: FindMASA and Street Art Cities ----------
+
+async function muralArchivesTool(input, ctx, state) {
+  const site = ['findmasa', 'streetartcities'].includes(input.site) ? input.site : 'both';
+  const artist = String(input.artist || '').replace(/^@/, '').replace(/sf$/i, (m) => m).trim();
+  const notes = [];
+  let works = [];
+  let pagesInfo = '';
+  if (artist) {
+    // A handle like "camer1sf" is often listed as "Camer1": try both.
+    const names = [...new Set([artist, artist.replace(/(sf|_sf|\.sf)$/i, '')])].filter(Boolean);
+    if (site !== 'streetartcities') {
+      let r = { artist: null, works: [] };
+      for (const n of names) { r = await masaArtist(n).catch((e) => ({ artist: null, works: [], error: e.message })); if (r.artist) break; }
+      notes.push(r.artist ? `FindMASA: ${r.artist.name} (${r.artist.url}), ${r.works.length} SF mural${r.works.length === 1 ? '' : 's'}${r.outside ? `, ${r.outside} elsewhere left out` : ''}` : `FindMASA: no SF artist matching "${artist}"${r.error ? ` (${r.error})` : ''}`);
+      works.push(...r.works);
+    }
+    if (site !== 'findmasa') {
+      let r = { artist: null, works: [] };
+      for (const n of names) { r = await sacArtist(n).catch(() => ({ artist: null, works: [] })); if (r.works.length) break; }
+      notes.push(r.works.length ? `Street Art Cities: ${r.artist.url}, ${r.works.length} SF artwork${r.works.length === 1 ? '' : 's'}${r.outside ? `, ${r.outside} elsewhere left out` : ''}` : `Street Art Cities: no SF artworks found for "${artist}" (artist pages are at streetartcities.com/artists/<name>)`);
+      works.push(...r.works);
+    }
+  } else {
+    if (site !== 'streetartcities') {
+      const n = Math.max(1, Math.round(Number(input.page) || 1));
+      const r = await masaCityPage(n);
+      notes.push(`FindMASA SF list page ${n} of ${r.pages}${r.total ? ` (${r.total} murals in all)` : ''}: ${r.works.length} murals`);
+      if (n < r.pages) pagesInfo = ` For older FindMASA murals, call mural_archives with page ${n + 1}.`;
+      works.push(...r.works);
+    }
+    if (site !== 'findmasa' && !(Number(input.page) > 1)) {
+      const r = await sacRecent().catch(() => ({ works: [] }));
+      notes.push(`Street Art Cities recent SF additions: ${r.works.length}`);
+      works.push(...r.works);
+    }
+  }
+  // The same mural in both archives: keep one (the one with a photo).
+  const seen = new Map();
+  for (const w of works) {
+    const key = w.lat != null ? `${w.lat.toFixed(4)},${w.lng.toFixed(4)}|${norm2(w.artist)}` : `${w.url}`;
+    if (!seen.has(key) || (!seen.get(key).photo && w.photo)) seen.set(key, w);
+  }
+  works = [...seen.values()];
+  if (input.near && Number.isFinite(input.near.lat) && Number.isFinite(input.near.lng)) {
+    const rad = Math.min(5000, Math.max(50, Number(input.near.radius_m) || 1000));
+    works = works.filter((w) => w.lat != null).map((w) => ({ ...w, dist: Math.round(metresBetween(input.near, w)) })).filter((w) => w.dist <= rad).sort((a, b) => a.dist - b.dist);
+  }
+  if (!works.length) return { content: [txt(`${notes.join('\n')}\nNo murals to show.`)], summary: `Mural archives: nothing${artist ? ` for ${artist}` : ''}` };
+
+  // Photos, 24 per page when browsing one artist.
+  const per = 24;
+  const pages = artist ? Math.ceil(works.length / per) : 1;
+  const pg = artist ? Math.min(pages, Math.max(1, Math.round(Number(input.page) || 1))) : 1;
+  const slice = artist ? works.slice((pg - 1) * per, pg * per) : works.slice(0, 48);
+  state.archiveTags ||= new Map();
+  const tagged = slice.map((w) => {
+    const k = w.url || w.photo;
+    let tag = state.archiveTags.get(k);
+    if (!tag) { tag = `M${(state.nextM || 1)}`; state.nextM = (state.nextM || 1) + 1; state.archiveTags.set(k, tag); }
+    state.byId.set(tag, { id: tag, kind: 'page', url: w.photo, pageUrl: w.url, caption: [w.title, w.artist && `by ${w.artist}`, w.address].filter(Boolean).join(', '), credit: w.source, place: [w.title || 'Mural', w.address].filter(Boolean).join(', '), address: w.address || '', lat: w.lat, lng: w.lng, mapsUri: null, link: w.url });
+    return { ...w, tag };
+  });
+  const line = (w) => `${w.tag}. ${w.title ? `"${w.title}" ` : ''}by ${w.artist || '?'} — ${w.address || 'no address'}${w.neighborhood ? ` (${w.neighborhood})` : ''}${w.lat != null ? ` — ${w.lat.toFixed(6)},${w.lng.toFixed(6)}` : ''}${w.dist != null ? ` — ${w.dist} m away` : ''} — ${w.source}: ${w.url}`;
+  const content = [txt(`${notes.join('\n')}\n${tagged.map(line).join('\n')}`)];
+  const tiles = [];
+  for (let k = 0; k < tagged.length; k += 6) {
+    tiles.push(...(await Promise.all(tagged.slice(k, k + 6).map(async (w) => ({ id: w.tag, img: w.photo ? (await loadImage(w.photo.includes('imagekit.io') ? `${w.photo}?tr=w-600` : w.photo).catch(() => ({}))).buf || null : null })))));
+  }
+  for (let k = 0; k < tiles.length; k += 12) content.push(img(await garageSheet(tiles.slice(k, k + 12))));
+  content.push(txt(`Compare each photo with the user's photo (same wall and painted shapes, not just the artist's style). For a match, call place_photo_match with its label, then confirm its address in Street View.${artist && pg < pages ? ` For more of this artist's murals, call mural_archives with artist "${artist}" and page ${pg + 1}.` : ''}${pagesInfo}`));
+  return {
+    content,
+    summary: `Mural archives${artist ? ` for ${artist}` : ''}: ${works.length} SF mural${works.length === 1 ? '' : 's'} (${notes.map((n) => n.split(':')[0]).join(', ')})`,
+    ui: {
+      kind: 'addresses',
+      source: 'murals',
+      count: works.length,
+      addresses: works.filter((w) => w.address).slice(0, 300).map((w) => ({ address: w.address, name: `${w.title ? `"${w.title}" ` : ''}${w.artist ? `by ${w.artist}` : 'mural'}, ${w.source}`, lat: w.lat, lng: w.lng, nhood: w.neighborhood || null, source: 'murals' })),
+    },
+  };
+}
+const norm2 = (s = '') => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
+
+// ---------- places the user solved before ----------
+
+async function solvedCasesTool(input, ctx = {}) {
+  const { cases } = await listSolved();
+  let list = cases.filter((c) => c.answer && c.id !== ctx.jobId && (c.answer.address || c.answer.name));
+  if (!list.length) return { content: [txt('No solved cases yet: the user hasn\'t marked any earlier answers. Carry on with the other sources.')], summary: 'Solved cases: none yet' };
+  const words = (input.words || []).map((w) => String(w).toLowerCase().trim()).filter((w) => w.length > 1);
+  const textOf = (c) => [c.what, c.description, c.title, c.instructions, c.note, c.answer?.name, c.answer?.address, c.answer?.neighborhood, c.category].filter(Boolean).join(' ').toLowerCase();
+  if (words.length) {
+    list = list.map((c) => ({ ...c, score: words.filter((w) => textOf(c).includes(w)).length })).filter((c) => c.score > 0).sort((a, b) => b.score - a.score);
+  }
+  if (input.near && Number.isFinite(input.near.lat) && Number.isFinite(input.near.lng)) {
+    const rad = Math.min(8000, Math.max(100, Number(input.near.radius_m) || 1500));
+    list = list.filter((c) => Number.isFinite(c.answer.lat)).map((c) => ({ ...c, dist: Math.round(metresBetween(input.near, c.answer)) })).filter((c) => c.dist <= rad).sort((a, b) => a.dist - b.dist);
+  }
+  list = list.map((c, i) => ({ ...c, tag: `S${i + 1}` }));
+  const line = (c) => `${c.tag}. ${[c.answer.name, c.answer.address].filter(Boolean).join(', ')} — ${c.what || '?'}${c.answer.neighborhood ? ` — ${c.answer.neighborhood}` : ''}${Number.isFinite(c.answer.lat) ? ` — ${c.answer.lat.toFixed(6)},${c.answer.lng.toFixed(6)}` : ''}${c.dist != null ? ` — ${c.dist} m away` : ''} — user marked: ${c.verdict === 'correct' ? 'the app\'s answer was correct' : `real answer entered (app was ${c.verdict})`}${c.note ? ` — note: "${c.note}"` : ''} — case ${c.id}`;
+  const content = [txt(`${list.length} place${list.length === 1 ? '' : 's'} the user solved before${words.length ? ` matching ${words.map((w) => `"${w}"`).join(', ')}` : ''}:\n${list.slice(0, 60).map(line).join('\n') || '(none match)'}`)];
+  if (input.show_photos && list.length) {
+    const per = 24;
+    const pages = Math.ceil(list.length / per);
+    const page = Math.min(pages, Math.max(1, Math.round(Number(input.page) || 1)));
+    const slice = list.slice((page - 1) * per, page * per);
+    const tiles = await Promise.all(slice.map(async (c) => ({ id: c.tag, img: await fs.readFile(caseImagePath(c.id)).catch(() => null) })));
+    for (let k = 0; k < tiles.length; k += 12) content.push(img(await garageSheet(tiles.slice(k, k + 12))));
+    content.push(txt(`Photos page ${page} of ${pages}. If one shows the same place as this photo, check that address in Street View and say in your findings that it matches the user's earlier solved case (its id).${page < pages ? ` For more, call solved_cases with show_photos and page ${page + 1}.` : ''}`));
+  } else if (list.length) {
+    content.push(txt('Pass show_photos to compare their photos with this one.'));
+  }
+  return {
+    content,
+    summary: `Solved cases: ${list.length} earlier answer${list.length === 1 ? '' : 's'}${words.length ? ` matching ${words.join(', ')}` : ''}${input.show_photos ? ', photos compared' : ''}`,
+    ui: {
+      kind: 'addresses',
+      source: 'solved',
+      count: list.length,
+      addresses: list.filter((c) => c.answer.address).slice(0, 200).map((c) => ({ address: c.answer.address, name: `solved before: ${c.what || 'case'} ${c.id}`, lat: c.answer.lat, lng: c.answer.lng, nhood: c.answer.neighborhood || null, source: 'solved' })),
     },
   };
 }
@@ -1890,7 +2175,7 @@ async function findAddressesTool(input, ctx = {}) {
 // Which tools each search option adds. Tools not listed here are always on.
 export { metresBetween };
 
-const TOOL_OPTION = { place_photos: 'placephotos', place_photo_match: 'placephotos', hearts_sf: 'murals', area_blocks: 'sfdata', street_scan: 'streetview', street_trees: 'trees', find_buildings: 'sfdata', find_addresses: 'sfdata', find_businesses: 'sfdata', sf_open_data: 'sfdata', street_view: 'streetview', street_view_walk: 'streetview', street_sweeping: 'sweeping', parking_area: 'sweeping', utility_boxes: 'murals', box_designs: 'murals' };
+const TOOL_OPTION = { place_photos: 'placephotos', mural_archives: 'murals', hearts_sf: 'murals', area_blocks: 'sfdata', street_scan: 'streetview', street_trees: 'trees', find_buildings: 'sfdata', find_addresses: 'sfdata', find_businesses: 'sfdata', sf_open_data: 'sfdata', street_view: 'streetview', street_view_walk: 'streetview', street_sweeping: 'sweeping', parking_area: 'sweeping', utility_boxes: 'murals', box_designs: 'murals' };
 
 export function toolDefsFor(options = {}) {
   return TOOL_DEFS.filter((t) => !TOOL_OPTION[t.name] || options[TOOL_OPTION[t.name]]);
@@ -1960,6 +2245,7 @@ export function makeHandlers(ctx) {
     area_blocks: areaBlocksTool,
     sf_garages: (input) => sfGaragesTool(input, ctx),
     hearts_sf: (input) => heartsTool(input, ctx),
+    solved_cases: (input) => solvedCasesTool(input, ctx),
     place_photos: async (input) => {
       if (placeLookups >= config.maxPlaceLookups) {
         return { content: [txt(`The place-photo limit for this case is used up (${config.maxPlaceLookups} lookups). Work with what you have.`)], summary: 'Place-photo limit reached' };
@@ -1968,6 +2254,8 @@ export function makeHandlers(ctx) {
       return placePhotosTool(input, ctx, placePhotoState);
     },
     place_photo_match: (input) => placePhotoMatchTool(input, ctx, placePhotoState),
+    page_photos: (input) => pagePhotosTool(input, ctx, placePhotoState),
+    mural_archives: (input) => muralArchivesTool(input, ctx, placePhotoState),
     streetViewsLeft: () => config.maxStreetViews - streetViews,
     find_addresses: (input) => findAddressesTool(input, ctx),
     find_businesses: findBusinessesTool,

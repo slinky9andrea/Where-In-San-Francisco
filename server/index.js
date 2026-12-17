@@ -10,6 +10,8 @@ import { todaySpend } from './src/spend.js';
 import { googlePanoNear, isGooglePanoId } from './src/frontage.js';
 import { loadHearts, isHeartPhoto } from './src/hearts.js';
 import { heartsPageHtml } from './src/heartsPage.js';
+import { getFeedback, saveFeedback, listSolved } from './src/solved.js';
+import { findAddresses } from './src/tools.js';
 
 await ensureDirs();
 
@@ -167,6 +169,29 @@ app.get('/api/streetview', async (req, res) => {
     res.status(502).end();
   }
 });
+
+// The user's verdict on a finished case, and the list of solved places.
+app.get('/api/cases/:id/feedback', async (req, res) => {
+  const f = await getFeedback(req.params.id);
+  if (f === undefined) return res.status(404).json({ error: 'Case not found' });
+  res.json({ feedback: f });
+});
+app.post('/api/cases/:id/feedback', async (req, res) => {
+  // A typed-in real address gets the city's own coordinates when it's a plain "123 Street" address.
+  const resolve = async (address) => {
+    const m = /^(\d+)\s*[A-Za-z]?\s+(.+?)(?:,.*)?$/.exec(address.trim());
+    if (!m) return null;
+    const { list } = await findAddresses({ number: m[1], street: m[2] });
+    const hit = list.find((a) => a.lat != null);
+    return hit ? { lat: hit.lat, lng: hit.lng, neighborhood: hit.nhood || null } : null;
+  };
+  try {
+    res.json({ feedback: await saveFeedback(req.params.id, req.body || {}, resolve) });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+app.get('/api/solved', async (_req, res) => res.json(await listSolved()));
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found' }));
 

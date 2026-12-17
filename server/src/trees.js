@@ -72,6 +72,7 @@ function schema() {
           // Older exports: qaddress "118 Stillings Av"; current: description "118 Stillings Ave | Tree 2".
           address: pick(/^qaddress$/, /address/, /^description$/),
           street: pick(/^onstreet$/),
+          cross: pick(/^crossstreet$/),
           nhood: pick(/^analysis_neighborhood$/, /neighborhood/, /nhood/),
           status: pick(/^q?legalstatus$/, /legal/),
           site: pick(/^q?siteinfo$/, /siteinfo/, /site_info/),
@@ -129,9 +130,16 @@ export async function findTrees({ kinds = [], number, street, nhood, near, min_c
     clauses.push(`(${s.address} like '${soqlStr(n)} %' OR ${s.address} like '${soqlStr(n)}X %')`);
   }
   if (nhood && s.nhood) clauses.push(`upper(${s.nhood}) like '%${soqlStr(String(nhood).toUpperCase().trim())}%'`);
+  let streetFrag = '';
   if (street) {
     const frag = String(street).toUpperCase().replace(/\b(STREET|ST|AVENUE|AVE|AV|BOULEVARD|BLVD|DRIVE|DR|WAY|TERRACE|TER|PLACE|PL|COURT|CT|LANE|LN)\.?$/, '').trim();
-    if (frag) clauses.push(`upper(${s.street || s.address}) like '%${soqlStr(frag)}%'`);
+    // A corner tree is filed under the other street ("1041 Broadway", crossstreet "TAYLOR ST"),
+    // so look at the cross street too.
+    streetFrag = frag;
+    if (frag) {
+      const on = `upper(${s.street || s.address}) like '%${soqlStr(frag)}%'`;
+      clauses.push(s.cross ? `(${on} OR upper(${s.cross}) like '%${soqlStr(frag)}%')` : on);
+    }
   }
 
   const url = `https://${config.openDataDomain}/resource/${TREE_DATASET}.json`;
@@ -151,7 +159,13 @@ export async function findTrees({ kinds = [], number, street, nhood, near, min_c
     const address = cleanAddress(raw.replace(/^(\d+)X\b/i, '$1'));
     const pt = pointOf(r, s);
     const key = address.toLowerCase();
-    const cur = byAddr.get(key) || { address, trees: [], lat: 0, lng: 0, pts: 0, nhood: s.nhood ? r[s.nhood] || null : null };
+    const cur = byAddr.get(key) || { address, trees: [], lat: 0, lng: 0, pts: 0, nhood: s.nhood ? r[s.nhood] || null : null, corner: null };
+    // Filed under another street but at the corner of the one asked for ("1041 Broadway" at Taylor St).
+    if (streetFrag && s.cross && !cur.corner) {
+      const cross = String(r[s.cross] || '').toUpperCase();
+      const on = String(r[s.street] || address).toUpperCase();
+      if (cross.includes(streetFrag) && !on.includes(streetFrag)) cur.corner = cleanAddress(cross);
+    }
     cur.trees.push({
       species: shortSpecies(r[s.species]),
       site: s.site ? r[s.site] || null : null,
@@ -175,7 +189,7 @@ export async function findTrees({ kinds = [], number, street, nhood, near, min_c
       return {
         address: a.address,
         count: a.trees.length,
-        trees: desc,
+        trees: a.corner ? `${desc} (corner of ${a.corner})` : desc,
         nhood: a.nhood,
         lat: a.pts ? a.lat / a.pts : null,
         lng: a.pts ? a.lng / a.pts : null,

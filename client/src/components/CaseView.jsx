@@ -174,6 +174,7 @@ export default function CaseView({ id, capabilities }) {
       <section className="case__top">
         <Photo image={state.image} crops={state.crops} reddit={state.reddit} />
         <Verdict
+          caseId={id}
           result={r}
           running={running}
           error={state.error}

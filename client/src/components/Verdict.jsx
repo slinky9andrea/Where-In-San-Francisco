@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { STATUS_COPY, VERIFY_COPY } from '../kinds.js';
 import { PlaceMatches } from './PlaceMatches.jsx';
+import { Feedback } from './Feedback.jsx';
 
 function CopyBox({ text }) {
   const [copied, setCopied] = useState(false);
@@ -82,7 +83,7 @@ function EarlyLead({ lens, publicImage }) {
   );
 }
 
-export function Verdict({ result, running, error, stoppedError, status, steps, streetViewOn, lens, publicImage, placeMatches = [] }) {
+export function Verdict({ caseId, result, running, error, stoppedError, status, steps, streetViewOn, lens, publicImage, placeMatches = [] }) {
   if (error) {
     return (
       <section className="verdict verdict--error" aria-live="polite">
@@ -179,6 +180,8 @@ export function Verdict({ result, running, error, stoppedError, status, steps, s
       {v.summary && <p className="verdict__summary">{v.summary}</p>}
 
       {result.reddit_comment && <CopyBox text={result.reddit_comment} />}
+
+      {caseId && !running && <Feedback id={caseId} hasAnswer={Boolean(loc.address || loc.name || Number.isFinite(loc.lat))} />}
     </section>
   );
 }

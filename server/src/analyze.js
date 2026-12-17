@@ -301,7 +301,7 @@ export function addRegistryRest(candidates, registry = []) {
       lng: a.lng ?? undefined,
       neighborhood: a.nhood || undefined,
       status: 'listed',
-      source: ['business', 'trees', 'street', 'buildings', 'scan', 'both', 'nearby'].includes(a.source) ? a.source : 'addresses',
+      source: ['business', 'trees', 'street', 'buildings', 'scan', 'both', 'nearby', 'solved', 'murals'].includes(a.source) ? a.source : 'addresses',
     });
   }
   return out;

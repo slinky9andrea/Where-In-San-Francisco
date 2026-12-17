@@ -1886,3 +1886,40 @@ body {
 
 /* Note on the street-tree × building cross-reference */
 .all-locs__xref { margin: 4px 0 8px; padding: 8px 12px; border-left: 3px solid var(--accent, #c8a24a); background: color-mix(in srgb, currentColor 5%, transparent); font-size: 14px; }
+
+/* "Was this right?" on the answer card */
+.feedback { margin-top: 18px; padding-top: 14px; border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent); }
+.feedback p { margin: 0 0 6px; }
+.feedback__q { font-weight: 600; }
+.feedback__buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+.feedback__buttons .is-on { outline: 2px solid currentColor; }
+.feedback__form { display: grid; gap: 8px; margin-top: 10px; max-width: 520px; }
+.feedback__form label { display: grid; gap: 4px; font-size: 14px; }
+.feedback__form input { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); background: transparent; color: inherit; }
+.feedback__actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 14px; }
+.feedback__error { color: #b3261e; font-size: 14px; }
+.feedback__badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+.feedback__badge--correct { background: #d9f2e1; color: #135c2e; }
+.feedback__badge--close { background: #fdf0cf; color: #6b4a00; }
+.feedback__badge--wrong { background: #f8d9d6; color: #7a1f17; }
+@media (prefers-color-scheme: dark) {
+  .feedback__badge--correct { background: #1f4d2f; color: #c8f0d5; }
+  .feedback__badge--close { background: #574011; color: #fbe6b0; }
+  .feedback__badge--wrong { background: #5c211c; color: #f8d0cb; }
+  .feedback__error { color: #f2b8b5; }
+}
+.recent__solved { float: right; font-size: 14px; font-weight: 500; }
+
+/* Solved cases page */
+.solved { max-width: 900px; margin: 0 auto; padding: 0 16px 40px; }
+.solved__stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 16px 0 24px; }
+.solved__stats div { display: grid; padding: 12px; border-radius: 8px; background: color-mix(in srgb, currentColor 6%, transparent); }
+.solved__stats strong { font-size: 24px; }
+.solved__stats span { font-size: 13px; color: var(--muted); }
+.solved__list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.solved__row { display: grid; grid-template-columns: 96px 1fr auto; gap: 12px; align-items: center; color: inherit; text-decoration: none; padding: 8px; border-radius: 8px; }
+.solved__row:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
+.solved__row img { width: 96px; height: 72px; object-fit: cover; border-radius: 6px; }
+.solved__text { display: grid; gap: 2px; font-size: 14px; }
+.solved__what { font-weight: 600; }
+@media (max-width: 600px) { .solved__stats { grid-template-columns: repeat(2, 1fr); } }

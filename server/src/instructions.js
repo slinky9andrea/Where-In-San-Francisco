@@ -30,6 +30,22 @@ export function ignoreSpans(context = '') {
 
 // "Exclude any businesses, only include residences": a filter on the building lists, not words to ignore.
 const HOMES_ONLY_RE = /\b(?:exclude|excluding|no|not|skip|ignore|without|leave out|don'?t (?:include|want))\s+(?:any\s+|all\s+|the\s+)?(?:businesses|business|stores|shops|storefronts|commercial(?: buildings)?)\b|\bonly\s+(?:include\s+|look at\s+|search\s+)?(?:residences|residential|homes|houses|dwellings)\b|\b(?:residences|residential|homes|houses)\s+only\b/i;
+// Neighbourhoods the user names ("in the Castro neighborhood", "Mission District", "in Noe Valley").
+// Several share a name with a street (Castro, Mission, Haight, Fillmore, Divisadero, Clement…),
+// so a neighbourhood the user named must not be searched as a street.
+const SF_NHOODS = ['Castro', 'Mission', 'Haight', 'Haight-Ashbury', 'Noe Valley', 'Bernal Heights', 'Potrero Hill', 'Dogpatch', 'Bayview', 'Hunters Point', 'Excelsior', 'Outer Mission', 'Ingleside', 'Oceanview', 'Visitacion Valley', 'Portola', 'Glen Park', 'Diamond Heights', 'Twin Peaks', 'Cole Valley', 'Inner Sunset', 'Outer Sunset', 'Sunset', 'Parkside', 'Richmond', 'Inner Richmond', 'Outer Richmond', 'Sea Cliff', 'Presidio Heights', 'Pacific Heights', 'Marina', 'Cow Hollow', 'Russian Hill', 'Nob Hill', 'North Beach', 'Telegraph Hill', 'Chinatown', 'Financial District', 'Tenderloin', 'SoMa', 'South of Market', 'Mission Bay', 'Hayes Valley', 'Western Addition', 'Fillmore', 'Japantown', 'Lower Haight', 'Duboce Triangle', 'Lone Mountain', 'Laurel Heights', 'Anza Vista', 'NoPa', 'Alamo Square', 'Lakeshore', 'Lake Merced', 'West Portal', 'Forest Hill', "St. Francis Wood", 'Miraloma Park', 'Sunnyside', 'Crocker-Amazon', 'Silver Terrace', 'Upper Market', 'Eureka Valley', 'Corona Heights', 'Buena Vista', 'Clarendon Heights', 'Mission Terrace', 'Balboa Terrace', 'Westwood Park', 'Merced Heights', 'Lakeside', 'Stonestown', 'Golden Gate Heights', 'Inner Parkside', 'Outer Parkside', 'Embarcadero', 'Rincon Hill', 'Civic Center', 'Polk Gulch', 'Lower Pacific Heights', 'Jordan Park', 'Laurel Village'];
+export function nhoodsIn(context = '') {
+  const c = String(context);
+  const out = [];
+  for (const n of SF_NHOODS) {
+    const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\\?\s+/g, '\\s+');
+    // Named as a place, not as a street: not followed by St/Street/Ave/Blvd…
+    const re = new RegExp(`\\b(?:the\\s+)?${esc}\\b(?!\\s*(?:st|street|ave|avenue|blvd|boulevard|dr|drive|way|ter|terrace|pl|place|ct|court|rd|road)\\b)`, 'i');
+    if (re.test(c) && !out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
 // "house number ends with the number 1" → "1".
 export function numberEndsIn(context = '') {
   const m = /\bnumbers?\s+(?:that\s+|which\s+)?(?:ends?|ending)\s+(?:with|in)\s+(?:a\s+|the\s+)?(?:number\s+|digits?\s+)?(\d{1,3})\b/i.exec(String(context));

@@ -117,6 +117,22 @@ export const SF_SOURCES = [
     use: 'Instagram account of San Francisco garage doors. Instagram pages can\'t be opened here, so search for "garagedoork.sf" (posts and their captions or locations sometimes show up in search results), and treat any Lens match from this account as a strong lead.',
   },
   {
+    kind: 'murals',
+    option: 'murals',
+    name: 'FindMASA (findmasa.com)',
+    url: 'https://findmasa.com/city/san-francisco',
+    domains: ['findmasa.com'],
+    use: 'Community archive of about 900 San Francisco murals, each with its artist, street address, neighborhood, map point and photo. Use the mural_archives tool: by artist when a signature or Lens names one, or page through the SF list to compare photos.',
+  },
+  {
+    kind: 'murals',
+    option: 'murals',
+    name: 'Street Art Cities (streetartcities.com)',
+    url: 'https://streetartcities.com/cities/sanfrancisco',
+    domains: ['streetartcities.com'],
+    use: 'Community map of street art, with each artwork\'s title, artist, street address, date and photo. Use the mural_archives tool (artist pages are streetartcities.com/artists/<name>).',
+  },
+  {
     kind: 'hearts',
     option: 'murals',
     name: 'Hearts in SF sculptures (sfghf.org)',

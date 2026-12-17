@@ -71,7 +71,28 @@ const addrKey = (a = '') =>
     .replace(/[^a-z0-9]/g, '')
     .replace(/(street|st|avenue|ave|boulevard|blvd|terrace|ter|way|place|pl|court|ct|drive|dr|lane|ln)$/, '');
 
-// Words like "liquor" → also "liquors"; matches anywhere in the storefront name.
+// Does a registered name really use the word? "Church" fits "St Kevin Catholic Church" but not
+// "Churchill", "Church St Apts", "Church Street Gardens Hoa" or "210 Church, Lp" (a building named
+// after its street). Whole words only, plurals included ("liquor" → "Liquors").
+const STREET_WORD = /^(st|street|ave|av|avenue|blvd|boulevard|ter|terrace|way|pl|place|ct|court|dr|drive|ln|lane|rd|road|aly|alley)\b/i;
+const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export function nameUsesWord(name = '', terms = []) {
+  const n = String(name);
+  return terms.some((t) => {
+    const re = new RegExp(`(^|[^A-Za-z0-9])(${esc(t)}(?:S|ES|'S)?)(?![A-Za-z0-9])`, 'gi');
+    for (const m of n.matchAll(re)) {
+      const start = m.index + m[1].length;
+      const after = n.slice(start + m[2].length).replace(/^[\s.,-]+/, '');
+      const before = n.slice(0, start);
+      if (STREET_WORD.test(after)) continue; // "Church St", "Church Street Terrace"
+      if (/\d[\d\s-]*$/.test(before.trim()) && /^\s*(?:[,.-]|$|\b(?:apts?|apartments|bldg|building|llc|lp|hoa|owners?|condos?|homeowners)\b)/i.test(n.slice(start + m[2].length))) continue; // "210 Church, Lp"
+      return true;
+    }
+    return false;
+  });
+}
+
+// Words like "liquor" → also "liquors"; whole words in the storefront name.
 export async function findBusinesses({ words = [], nhood, street, near, metresBetween }) {
   const s = await schema();
   if (!s.name || !s.address) throw new Error(`the business dataset has unexpected columns (${s.keys.join(', ')})`);
@@ -104,6 +125,7 @@ export async function findBusinesses({ words = [], nhood, street, near, metresBe
     const address = titleCase(raw.replace(/\s+/g, ' '));
     const key = addrKey(address);
     const name = titleCase(String(r[s.name] || '').trim());
+    if (!nameUsesWord(name, terms)) continue; // the SQL "like" also matched "Churchill", "Church St Apts"…
     const pt = pointOf(r[s.point]);
     const cur = byAddr.get(key);
     if (cur) {

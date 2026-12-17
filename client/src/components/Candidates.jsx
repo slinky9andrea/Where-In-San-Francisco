@@ -175,7 +175,9 @@ export function AllLocations({ candidates: all, best, crossChecked = false }) {
   const scanned = unranked.filter((c) => c.source === 'scan');
   const both = unranked.filter((c) => c.source === 'both');
   const nearby = unranked.filter((c) => c.source === 'nearby');
-  const numbered = unranked.filter((c) => !['business', 'trees', 'street', 'buildings', 'scan', 'both', 'nearby'].includes(c.source));
+  const solvedBefore = unranked.filter((c) => c.source === 'solved');
+  const archived = unranked.filter((c) => c.source === 'murals');
+  const numbered = unranked.filter((c) => !['business', 'trees', 'street', 'buildings', 'scan', 'both', 'nearby', 'solved', 'murals'].includes(c.source));
   const less = list.filter((c) => c.status === 'ruled_out' || c.status === 'viewed');
   const open = list.filter((c) => !less.includes(c) && !unranked.includes(c));
   return (
@@ -232,6 +234,20 @@ export function AllLocations({ candidates: all, best, crossChecked = false }) {
           <h3 className="all-locs__h">One address per block along the street ({perBlock.length})</h3>
           <p className="muted all-locs__note">From the city's address registry: a mid-block address on every block, so each Street View link shows most of that block. Not ranked or checked by the assistant.</p>
           <LongList rows={perBlock} prefix="s" />
+        </>
+      )}
+      {archived.length > 0 && (
+        <>
+          <h3 className="all-locs__h">Murals in the archives ({archived.length})</h3>
+          <p className="muted all-locs__note">From FindMASA and Street Art Cities: murals the assistant compared with your photo, with their addresses. Not checked in Street View unless listed as a candidate above.</p>
+          <LongList rows={archived} prefix="ma" />
+        </>
+      )}
+      {solvedBefore.length > 0 && (
+        <>
+          <h3 className="all-locs__h">Places you solved before ({solvedBefore.length})</h3>
+          <p className="muted all-locs__note">Answers you confirmed or entered on earlier cases, which the assistant compared with this photo.</p>
+          <LongList rows={solvedBefore} prefix="sv" />
         </>
       )}
       {nearby.length > 0 && (

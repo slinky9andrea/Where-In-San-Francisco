@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { config, costUsd } from './config.js';
 import { systemPrompt } from './prompt.js';
-import { ignoreList, ignoredIn, leaningOn, streetsIn, mentionsStreet, aboutAPerson, searchKey, homesOnly } from './instructions.js';
+import { ignoreList, ignoredIn, leaningOn, streetsIn, mentionsStreet, aboutAPerson, searchKey, homesOnly, nhoodsIn } from './instructions.js';
 import { toolDefsFor, makeHandlers, metresBetween } from './tools.js';
 import { emit, requestStop } from './jobs.js';
 
@@ -153,6 +153,16 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
   let flattenAll = false; // set if the API rejects how server-tool results are paired
   const ignored = ignoreList(context);
   const streets = streetsIn(context);
+  // Neighbourhoods the user named that share a name with a street ("the Castro" vs Castro St).
+  const nhoods = nhoodsIn(context);
+  const warnedStreets = new Set();
+  const STREET_TOOLS = new Set(['find_buildings', 'find_addresses', 'street_scan', 'street_trees', 'find_businesses']);
+  const nhoodAsStreet = (input = {}) => {
+    const st = String(input.street || '').toLowerCase().replace(/\b(st|street|ave|avenue|blvd|boulevard)\.?$/, '').trim();
+    if (!st) return null;
+    if (streets.some((x) => x.name.toLowerCase() === st)) return null; // the user named that street too
+    return nhoods.find((n) => n.toLowerCase() === st || n.toLowerCase().split(/[\s-]+/)[0] === st) || null;
+  };
   let offStreetSearches = 0;
   let ignoreReminders = []; // added to the next user message
   let revisedForIgnore = false;
@@ -524,10 +534,23 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
             content: `Not run. Your reasoning for this step leans on ${words.map((w) => `"${w}"`).join(', ')}: "${leaning[0].slice(0, 200)}". The user told you to ignore ${ignored.phrases.map((p) => `"${p}"`).join(', ')}, so a place known for those things is not a lead. Choose places only from the permanent features (building, door, number, siding, colours, steps, street furniture) and don't list this place as a candidate unless those features alone point to it.`,
           };
         }
+        // "In the Castro neighborhood" is the whole area, not Castro St. Stopped once per street;
+        // a second try goes through (the evidence may really point to that street).
+        const nh = STREET_TOOLS.has(tu.name) ? nhoodAsStreet(tu.input) : null;
+        if (nh && !warnedStreets.has(nh)) {
+          warnedStreets.add(nh);
+          emit(job, 'note', { text: `You named the ${nh} neighborhood, not ${nh} Street, so I'll search the whole neighborhood rather than just the street.` });
+          return {
+            type: 'tool_result',
+            tool_use_id: tu.id,
+            is_error: true,
+            content: `Not run. The user named the ${nh} NEIGHBORHOOD, not ${tu.input.street} street. Search the whole neighborhood: ${tu.name === 'street_scan' ? `list the neighborhood's buildings with find_buildings (nhood "${nh}", plus kinds, stories or built years) and walk or scan the streets they are on` : `call ${tu.name} again with nhood "${nh}" and no street (add other filters such as kinds, stories or built years)`}. Only search ${tu.input.street} street itself if other evidence (a sign, a Lens match, a caption) points to that street.`,
+          };
+        }
         try {
           if (!handler) throw new Error(`Unknown tool ${tu.name}`);
           const out = await handler(tu.input || {});
-          emit(job, 'tool', { tool: tu.name, summary: out.summary, ui: out.ui });
+          emit(job, 'tool', { tool: tu.name, summary: out.summary, ui: out.ui, input: JSON.stringify(tu.input || {}).slice(0, 600) });
           noteLooked(out.ui, looked);
           if (out.ui?.kind === 'addresses') for (const a of out.ui.addresses || []) if (!registry.has(a.address) || (a.source === 'both' && registry.get(a.address).source !== 'both')) registry.set(a.address, a);
           if (out.ui?.kind === 'addresses' && ['buildings', 'trees', 'scan'].includes(out.ui.source)) {
@@ -541,7 +564,7 @@ export async function runAgent(job, { firstMessage, image, seen, options = {}, c
           for (const block of out.content) if (block.type === 'text') harvestUrls(block.text, seen);
           return { type: 'tool_result', tool_use_id: tu.id, content: out.content };
         } catch (err) {
-          emit(job, 'tool', { tool: tu.name, summary: `${tu.name} failed: ${err.message}`, failed: true });
+          emit(job, 'tool', { tool: tu.name, summary: `${tu.name} failed: ${err.message}`, failed: true, input: JSON.stringify(tu.input || {}).slice(0, 600) });
           return { type: 'tool_result', tool_use_id: tu.id, content: `Error: ${err.message}`, is_error: true };
         }
       }),
